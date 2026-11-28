@@ -252,7 +252,7 @@ export function createStripeCheckoutRouter({
   const router = Router();
 
   // ==========================================================
-  // 5.1 CREATE ORDER AND CHECKOUT AUTHORIZATION TOKEN
+  // 5.1 ATOMIC ORDER AND CHECKOUT AUTHORIZATION CREATION
   // ==========================================================
 
   router.post(
@@ -315,69 +315,61 @@ export function createStripeCheckoutRouter({
       }
 
       try {
+        // Generate the checkout authorization credentials.
+
         const { token, tokenHash, expiresAt } = createCheckoutToken();
 
-        const orderId = await paymentDb("/rest/v1/rpc/create_checkout_order", {
-          method: "POST",
+        // Create the order, order items and checkout authorization
+        // within one database transaction.
+        //
+        // If any operation fails, PostgreSQL rolls back the
+        // entire transaction.
 
-          body: JSON.stringify({
-            p_customer_name: data.customerName,
-            p_customer_email: data.customerEmail,
-            p_customer_address: data.customerAddress,
-            p_postal_code: postalCode,
-            p_city: data.city,
-            p_items: data.items,
-            p_shipping_method: data.shippingMethod,
+        const orderId = await paymentDb(
+          "/rest/v1/rpc/create_secure_checkout_order",
+          {
+            method: "POST",
 
-            p_pickup_point: pickupPoint
-              ? {
-                  id: pickupPoint.id,
-                  name: pickupPoint.name,
-                }
-              : null,
+            body: JSON.stringify({
+              p_customer_name: data.customerName,
+              p_customer_email: data.customerEmail,
+              p_customer_address: data.customerAddress,
+              p_postal_code: postalCode,
+              p_city: data.city,
+              p_items: data.items,
+              p_shipping_method: data.shippingMethod,
 
-            p_customer_id: res.locals.customerId ?? null,
-          }),
-        });
+              p_pickup_point: pickupPoint
+                ? {
+                    id: pickupPoint.id,
+                    name: pickupPoint.name,
+                  }
+                : null,
+
+              p_customer_id: res.locals.customerId ?? null,
+
+              p_checkout_token_hash: tokenHash,
+
+              p_checkout_token_expires_at: expiresAt,
+            }),
+          },
+        );
+
+        // Verify that the database returned a valid order ID.
 
         if (!uuidSchema.safeParse(orderId).success) {
           throw new Error("Database returned an invalid order ID");
         }
 
-        const params = new URLSearchParams({
-          id: `eq.${orderId}`,
-          checkout_token_hash: "is.null",
-          select: "id",
-        });
-
-        const updatedOrders = await paymentDb(`/rest/v1/orders?${params}`, {
-          method: "PATCH",
-
-          headers: {
-            Prefer: "return=representation",
-          },
-
-          body: JSON.stringify({
-            checkout_token_hash: tokenHash,
-            checkout_token_expires_at: expiresAt,
-            updated_at: new Date().toISOString(),
-          }),
-        });
-
-        if (
-          !Array.isArray(updatedOrders) ||
-          updatedOrders.length !== 1 ||
-          updatedOrders[0]?.id !== orderId
-        ) {
-          throw new Error("Could not initialize checkout authorization");
-        }
+        // Return the original checkout token to the customer.
+        // Only its hash is stored in the database.
 
         return res.status(201).json({
           orderId,
           checkoutToken: token,
         });
       } catch {
-        console.error("Secure order creation failed");
+        console.error("Atomic secure order creation failed");
 
         return res.status(500).json({
           error: "Could not create order",
