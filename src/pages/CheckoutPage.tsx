@@ -3,13 +3,9 @@ import { Link } from "react-router";
 
 import { useCart } from "../features/cart/useCart";
 import { createOrder, type ShippingMethod } from "../services/orderService";
+import { createStripeCheckout } from "../services/stripeCheckoutService";
 
 const API_URL = import.meta.env.VITE_API_URL || "http://localhost:3001";
-
-type StripeCheckoutResponse = {
-  sessionId: string;
-  url: string;
-};
 
 type ServicePoint = {
   id: string;
@@ -45,54 +41,6 @@ function normalizePostalCode(value: string): string {
 
 function isValidPostalCode(value: string): boolean {
   return /^\d{5}$/.test(normalizePostalCode(value));
-}
-
-async function createStripeCheckout(
-  orderId: string,
-): Promise<StripeCheckoutResponse> {
-  const response = await fetch(`${API_URL}/api/stripe/checkout`, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({ orderId }),
-  });
-
-  const contentType = response.headers.get("content-type") ?? "";
-
-  if (!contentType.includes("application/json")) {
-    throw new Error(
-      "Servern skickade ett oväntat svar. Kontrollera API-servern.",
-    );
-  }
-
-  const result: {
-    sessionId?: string;
-    url?: string;
-    error?: string;
-  } = await response.json();
-
-  if (!response.ok) {
-    throw new Error(result.error ?? "Kunde inte starta Stripe-betalningen.");
-  }
-
-  if (typeof result.sessionId !== "string" || typeof result.url !== "string") {
-    throw new Error("Stripe Checkout-svaret saknar sessionsinformation.");
-  }
-
-  const checkoutUrl = new URL(result.url);
-
-  if (
-    checkoutUrl.protocol !== "https:" ||
-    checkoutUrl.hostname !== "checkout.stripe.com"
-  ) {
-    throw new Error("Servern returnerade en ogiltig Stripe Checkout-adress.");
-  }
-
-  return {
-    sessionId: result.sessionId,
-    url: result.url,
-  };
 }
 
 function CheckoutPage() {
@@ -229,7 +177,7 @@ function CheckoutPage() {
     try {
       // Always create a new order using the current form,
       // cart and shipping selection. Never reuse a stale order.
-      const currentOrderId = await createOrder({
+      const currentOrder = await createOrder({
         customerName: `${firstName.trim()} ${lastName.trim()}`.trim(),
         customerEmail: email.trim(),
         customerAddress: address.trim(),
@@ -240,7 +188,7 @@ function CheckoutPage() {
         items,
       });
 
-      const checkout = await createStripeCheckout(currentOrderId);
+      const checkout = await createStripeCheckout(currentOrder);
 
       // Stripe handles payment and the signed webhook
       // confirms the final payment status.

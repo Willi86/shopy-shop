@@ -10,8 +10,8 @@ import helmet from "helmet";
 import multer from "multer";
 import { XMLParser, XMLValidator } from "fast-xml-parser";
 import { z } from "zod";
-import crypto from "node:crypto";
 import Stripe from "stripe";
+import { createStripeCheckoutRouter } from "./payments/stripeCheckoutRoutes.js";
 import { algoliasearch } from "algoliasearch";
 import { createSupplierRouter } from "./integrations/supplierRoutes.js";
 import {
@@ -19,7 +19,6 @@ import {
   getEstimatedDelivery,
   normalizePostalCode,
   shippingConfig,
-  validateServicePoint,
 } from "./shipping/shippingService.js";
 import { createAlgoliaRouter } from "./integrations/algoliaRoutes.js";
 import googleAuthRoutes, {
@@ -50,9 +49,6 @@ const SUPABASE_SERVICE_ROLE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY;
 const STRIPE_SECRET_KEY = process.env.STRIPE_SECRET_KEY;
 const STRIPE_WEBHOOK_SECRET = process.env.STRIPE_WEBHOOK_SECRET;
 
-// Legacy test payment webhook
-const PAYMENT_WEBHOOK_SECRET = process.env.TEST_PAYMENT_WEBHOOK_SECRET;
-
 // Algolia configuration
 const ALGOLIA_APP_ID = process.env.ALGOLIA_APP_ID;
 
@@ -77,10 +73,6 @@ if (!STRIPE_WEBHOOK_SECRET?.startsWith("whsec_")) {
 
 if (!SUPABASE_URL || !SUPABASE_PUBLISHABLE_KEY || !SUPABASE_SERVICE_ROLE_KEY) {
   throw new Error("Missing Supabase environment variables");
-}
-
-if (!PAYMENT_WEBHOOK_SECRET || PAYMENT_WEBHOOK_SECRET.length < 32) {
-  throw new Error("Missing or invalid TEST_PAYMENT_WEBHOOK_SECRET");
 }
 
 if (!ALGOLIA_APP_ID || !ALGOLIA_API_KEY) {
@@ -417,97 +409,6 @@ app.post(
 );
 
 // ============================================================
-// 8. LEGACY TEST PAYMENT WEBHOOK
-// IMPORTANT: Must be registered before express.json()
-// ============================================================
-
-// This webhook uses an HMAC signature.
-// It remains available for the assignment's test-payment flow.
-
-app.post(
-  "/api/payments/webhook",
-  express.raw({
-    type: "application/json",
-    limit: "32kb",
-  }),
-  async (req, res) => {
-    const signature = req.get("x-test-signature");
-
-    if (!signature || !Buffer.isBuffer(req.body)) {
-      return res.status(400).json({
-        error: "Missing signature or request body",
-      });
-    }
-
-    const expected =
-      "sha256=" +
-      crypto
-        .createHmac("sha256", PAYMENT_WEBHOOK_SECRET)
-        .update(req.body)
-        .digest("hex");
-
-    const actualBuffer = Buffer.from(signature, "utf8");
-
-    const expectedBuffer = Buffer.from(expected, "utf8");
-
-    if (
-      actualBuffer.length !== expectedBuffer.length ||
-      !crypto.timingSafeEqual(actualBuffer, expectedBuffer)
-    ) {
-      return res.status(401).json({
-        error: "Invalid webhook signature",
-      });
-    }
-
-    let event;
-
-    try {
-      event = JSON.parse(req.body.toString("utf8"));
-    } catch {
-      return res.status(400).json({
-        error: "Invalid webhook JSON",
-      });
-    }
-
-    const parsed = z
-      .object({
-        eventId: uuidSchema,
-        paymentId: uuidSchema,
-        type: z.enum(["payment.succeeded", "payment.failed"]),
-      })
-      .safeParse(event);
-
-    if (!parsed.success) {
-      return res.status(400).json({
-        error: "Invalid webhook event",
-      });
-    }
-
-    try {
-      const result = await paymentDb(
-        "/rest/v1/rpc/process_test_payment_webhook",
-        {
-          method: "POST",
-          body: JSON.stringify({
-            p_event_id: parsed.data.eventId,
-            p_payment_id: parsed.data.paymentId,
-            p_event_type: parsed.data.type,
-          }),
-        },
-      );
-
-      return res.json(result);
-    } catch (error) {
-      console.error("Webhook failed:", error);
-
-      return res.status(500).json({
-        error: "Could not process webhook",
-      });
-    }
-  },
-);
-
-// ============================================================
 // 9. STANDARD JSON MIDDLEWARE
 // ============================================================
 
@@ -523,8 +424,8 @@ app.use(
 // ============================================================
 
 // Mounted immediately after express.json() so the auth routes
-// have access to parsed JSON bodies, while the Stripe and legacy
-// payment webhooks above keep their raw-body signature checks.
+// have access to parsed JSON bodies, while the Stripe
+// payment webhook above keeps its raw-body signature checks.
 // Google/customer authentication remains unchanged.
 app.use("/api/auth", googleAuthRoutes);
 
@@ -1201,343 +1102,18 @@ app.post(
 );
 
 // ============================================================
-// 17. CHECKOUT - SECURE ORDER CREATION
+// 17. SECURE CHECKOUT AND STRIPE SESSION CREATION
 // ============================================================
 
-// Validates customer information, shipping selection,
-// and products before creating the order in Supabase.
-//
-// Product prices and shipping totals are calculated
-// by the database, not by the browser.
-
-const checkoutSchema = z.object({
-  customerName: z.string().trim().min(1).max(200),
-
-  customerEmail: z.email(),
-
-  customerAddress: z.string().trim().min(1).max(500),
-
-  postalCode: z.string().trim().min(1).max(30),
-
-  city: z.string().trim().min(1).max(150),
-
-  shippingMethod: z.enum(["pickup", "home"]),
-
-  pickupPointId: z.string().trim().min(1).max(100).optional(),
-
-  items: z
-    .array(
-      z.object({
-        productId: uuidSchema,
-
-        quantity: z.number().int().min(1).max(100),
-      }),
-    )
-    .min(1)
-    .max(100),
-});
-
-// POST /api/checkout
-app.post("/api/checkout", optionalCustomer, async (req, res) => {
-  const parsed = checkoutSchema.safeParse(req.body);
-
-  if (!parsed.success) {
-    return res.status(400).json({
-      error: "Invalid checkout information",
-      details: z.treeifyError(parsed.error),
-    });
-  }
-
-  const data = parsed.data;
-
-  let postalCode;
-
-  try {
-    postalCode = normalizePostalCode(data.postalCode);
-  } catch {
-    return res.status(400).json({
-      error: "Invalid Swedish postal code",
-    });
-  }
-
-  let pickupPoint = null;
-
-  if (data.shippingMethod === "pickup") {
-    if (!data.pickupPointId) {
-      return res.status(400).json({
-        error: "Select a pickup point",
-      });
-    }
-
-    try {
-      pickupPoint = await validateServicePoint(postalCode, data.pickupPointId);
-    } catch (error) {
-      console.error("Pickup point validation failed:", error);
-
-      return res.status(502).json({
-        error: "Could not validate pickup point",
-      });
-    }
-
-    if (!pickupPoint) {
-      return res.status(400).json({
-        error: "Invalid pickup point for this postal code",
-      });
-    }
-  } else if (data.pickupPointId) {
-    return res.status(400).json({
-      error: "Home delivery cannot have a pickup point",
-    });
-  }
-
-  try {
-    const orderId = await paymentDb("/rest/v1/rpc/create_checkout_order", {
-      method: "POST",
-      body: JSON.stringify({
-        p_customer_name: data.customerName,
-        p_customer_email: data.customerEmail,
-        p_customer_address: data.customerAddress,
-        p_postal_code: postalCode,
-        p_city: data.city,
-        p_items: data.items,
-        p_shipping_method: data.shippingMethod,
-        p_pickup_point: pickupPoint
-          ? {
-              id: pickupPoint.id,
-              name: pickupPoint.name,
-            }
-          : null,
-        p_customer_id: res.locals.customerId ?? null,
-      }),
-    });
-
-    return res.status(201).json({
-      orderId,
-    });
-  } catch (error) {
-    console.error("Checkout failed:", error);
-
-    return res.status(500).json({
-      error: "Could not create order",
-    });
-  }
-});
-
-// ============================================================
-// 18. LEGACY TEST PAYMENT CREATION
-// ============================================================
-
-// Creates or reuses a pending test payment.
-// This is separate from Stripe Checkout.
-
-app.post("/api/payments/create", async (req, res) => {
-  const parsed = z
-    .object({
-      orderId: uuidSchema,
-    })
-    .safeParse(req.body);
-
-  if (!parsed.success) {
-    return res.status(400).json({
-      error: "Invalid order ID",
-    });
-  }
-
-  try {
-    const orderId = parsed.data.orderId;
-
-    const params = new URLSearchParams({
-      id: `eq.${orderId}`,
-      select: "id,total_price,payment_status,order_status",
-      limit: "1",
-    });
-
-    const orders = await paymentDb(`/rest/v1/orders?${params}`);
-
-    const order = orders?.[0];
-
-    if (!order) {
-      return res.status(404).json({
-        error: "Order not found",
-      });
-    }
-
-    if (order.order_status === "cancelled") {
-      return res.status(409).json({
-        error: "Order is cancelled",
-      });
-    }
-
-    if (order.payment_status === "paid") {
-      return res.status(409).json({
-        error: "Order already paid",
-      });
-    }
-
-    const existingParams = new URLSearchParams({
-      order_id: `eq.${orderId}`,
-      status: "eq.pending",
-      select: "id,order_id,amount,status",
-      order: "created_at.desc",
-      limit: "1",
-    });
-
-    const existing = await paymentDb(
-      `/rest/v1/test_payments?${existingParams}`,
-    );
-
-    if (existing?.length) {
-      return res.json({
-        paymentId: existing[0].id,
-        orderId: existing[0].order_id,
-        amount: Number(existing[0].amount),
-        currency: "SEK",
-        status: existing[0].status,
-      });
-    }
-
-    const payments = await paymentDb("/rest/v1/test_payments", {
-      method: "POST",
-      headers: {
-        Prefer: "return=representation",
-      },
-      body: JSON.stringify({
-        order_id: order.id,
-        amount: order.total_price,
-        status: "pending",
-      }),
-    });
-
-    const payment = payments?.[0];
-
-    if (!payment) {
-      throw new Error("Payment was not returned");
-    }
-
-    return res.status(201).json({
-      paymentId: payment.id,
-      orderId: order.id,
-      amount: Number(payment.amount),
-      currency: "SEK",
-      status: "pending",
-    });
-  } catch (error) {
-    console.error("Create payment failed:", error);
-
-    return res.status(500).json({
-      error: "Could not create payment",
-    });
-  }
-});
-
-// ============================================================
-// 19. STRIPE CHECKOUT - CREATE PAYMENT SESSION
-// ============================================================
-
-// Uses the amount stored in the Supabase order.
-// The frontend cannot override the payment amount.
-
-app.post("/api/stripe/checkout", async (req, res) => {
-  const parsed = z
-    .object({
-      orderId: uuidSchema,
-    })
-    .safeParse(req.body);
-
-  if (!parsed.success) {
-    return res.status(400).json({
-      error: "Invalid order ID",
-    });
-  }
-
-  try {
-    const orderId = parsed.data.orderId;
-
-    const params = new URLSearchParams({
-      id: `eq.${orderId}`,
-      select: "id,total_price,payment_status,order_status",
-      limit: "1",
-    });
-
-    const orders = await paymentDb(`/rest/v1/orders?${params}`);
-
-    const order = orders?.[0];
-
-    if (!order) {
-      return res.status(404).json({
-        error: "Order not found",
-      });
-    }
-
-    if (order.payment_status === "paid" || order.order_status === "cancelled") {
-      return res.status(409).json({
-        error: "Order is already paid or cancelled",
-      });
-    }
-
-    // Stripe expects SEK amounts in öre.
-    const amountInOre = Math.round(Number(order.total_price) * 100);
-
-    if (!Number.isSafeInteger(amountInOre) || amountInOre < 100) {
-      return res.status(400).json({
-        error: "Invalid order amount",
-      });
-    }
-
-    const session = await stripe.checkout.sessions.create({
-      mode: "payment",
-
-      client_reference_id: orderId,
-
-      metadata: {
-        orderId,
-      },
-
-      line_items: [
-        {
-          price_data: {
-            currency: "sek",
-
-            product_data: {
-              name: `Shopy Shop order ${orderId.slice(0, 8)}`,
-            },
-
-            unit_amount: amountInOre,
-          },
-
-          quantity: 1,
-        },
-      ],
-
-      success_url: `${FRONTEND_ORIGIN}/checkout/success?session_id={CHECKOUT_SESSION_ID}`,
-
-      cancel_url: `${FRONTEND_ORIGIN}/checkout/cancel?order_id=${encodeURIComponent(orderId)}`,
-    });
-
-    await paymentDb("/rest/v1/stripe_checkout_sessions", {
-      method: "POST",
-      headers: {
-        Prefer: "resolution=ignore-duplicates",
-      },
-      body: JSON.stringify({
-        session_id: session.id,
-        order_id: orderId,
-        status: "open",
-      }),
-    });
-
-    return res.status(201).json({
-      sessionId: session.id,
-      url: session.url,
-    });
-  } catch (error) {
-    console.error("Stripe Checkout failed:", error);
-
-    return res.status(500).json({
-      error: "Could not create Stripe Checkout session",
-    });
-  }
-});
+app.use(
+  "/api",
+  createStripeCheckoutRouter({
+    stripe,
+    paymentDb,
+    optionalCustomer,
+    frontendOrigin: FRONTEND_ORIGIN,
+  }),
+);
 
 // ============================================================
 // 20. STRIPE CHECKOUT - VERIFY PAYMENT STATUS
