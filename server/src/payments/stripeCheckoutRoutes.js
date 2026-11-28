@@ -4,11 +4,19 @@ import { z } from "zod";
 import { createCheckoutToken, verifyCheckoutToken } from "./checkoutToken.js";
 
 import {
+  reserveStripeCheckout,
+  StripeReservationError,
+} from "./stripeCheckoutReservation.js";
+
+import {
   normalizePostalCode,
   validateServicePoint,
 } from "../shipping/shippingService.js";
 
 const CURRENCY = "sek";
+
+const STRIPE_REQUEST_TIMEOUT_MS = 15_000;
+const MINIMUM_RETRY_TIME_MS = 30_000;
 
 const uuidSchema = z.uuid();
 
@@ -44,13 +52,13 @@ const stripeCheckoutSchema = z.object({
   checkoutToken: z.string().regex(/^[a-f0-9]{64}$/),
 });
 
+// ============================================================
+// 1. SHARED PAYMENT HELPERS
+// ============================================================
+
 function preventCaching(_req, res, next) {
   res.setHeader("Cache-Control", "no-store");
   next();
-}
-
-function createStripeIdempotencyKey(orderId) {
-  return `sururhome-checkout-v1-${orderId}`;
 }
 
 function isMatchingStripeSession(session, orderId, amount) {
@@ -74,6 +82,50 @@ function isPayableStripeSession(session) {
   );
 }
 
+function buildStripeRequestParameters({ orderId, amount, frontendOrigin }) {
+  return {
+    mode: "payment",
+
+    adaptive_pricing: {
+      enabled: false,
+    },
+
+    client_reference_id: orderId,
+
+    metadata: {
+      orderId,
+    },
+
+    line_items: [
+      {
+        price_data: {
+          currency: CURRENCY,
+
+          product_data: {
+            name: `SururHome order ${orderId.slice(0, 8)}`,
+          },
+
+          unit_amount: amount,
+        },
+
+        quantity: 1,
+      },
+    ],
+
+    success_url:
+      `${frontendOrigin}/checkout/success` +
+      "?session_id={CHECKOUT_SESSION_ID}",
+
+    cancel_url:
+      `${frontendOrigin}/checkout/cancel` +
+      `?order_id=${encodeURIComponent(orderId)}`,
+  };
+}
+
+// ============================================================
+// 2. STRIPE SESSION DATABASE OPERATIONS
+// ============================================================
+
 async function findStoredStripeSession(paymentDb, orderId) {
   const params = new URLSearchParams({
     order_id: `eq.${orderId}`,
@@ -93,11 +145,15 @@ async function findStoredStripeSession(paymentDb, orderId) {
 }
 
 async function storeStripeSession(paymentDb, orderId, sessionId) {
-  await paymentDb("/rest/v1/stripe_checkout_sessions", {
+  const params = new URLSearchParams({
+    on_conflict: "order_id",
+  });
+
+  await paymentDb(`/rest/v1/stripe_checkout_sessions?${params}`, {
     method: "POST",
 
     headers: {
-      Prefer: "resolution=ignore-duplicates",
+      Prefer: "resolution=ignore-duplicates,return=minimal",
     },
 
     body: JSON.stringify({
@@ -109,12 +165,83 @@ async function storeStripeSession(paymentDb, orderId, sessionId) {
 
   const storedSession = await findStoredStripeSession(paymentDb, orderId);
 
-  if (!storedSession || storedSession.session_id !== sessionId) {
+  if (
+    !storedSession ||
+    storedSession.order_id !== orderId ||
+    storedSession.session_id !== sessionId
+  ) {
     throw new Error("Stripe session persistence conflict");
   }
 
   return storedSession;
 }
+
+// ============================================================
+// 3. EXISTING STRIPE SESSION VERIFICATION
+// ============================================================
+
+async function respondWithExistingSession({
+  stripe,
+  storedSession,
+  orderId,
+  amount,
+  res,
+}) {
+  const existingSession = await stripe.checkout.sessions.retrieve(
+    storedSession.session_id,
+  );
+
+  if (!isMatchingStripeSession(existingSession, orderId, amount)) {
+    console.error("Existing Stripe session verification failed", { orderId });
+
+    return res.status(409).json({
+      error: "Payment session verification failed",
+    });
+  }
+
+  if (
+    storedSession.status === "open" &&
+    isPayableStripeSession(existingSession)
+  ) {
+    return res.status(200).json({
+      sessionId: existingSession.id,
+      url: existingSession.url,
+    });
+  }
+
+  return res.status(409).json({
+    error: "Existing payment session is no longer available",
+  });
+}
+
+// ============================================================
+// 4. PAYMENT RESERVATION ERROR HANDLING
+// ============================================================
+
+function respondWithReservationError(error, orderId, res) {
+  console.error("Stripe payment reservation rejected", {
+    orderId,
+    code: error.code,
+  });
+
+  switch (error.code) {
+    case "RESERVATION_EXPIRED":
+    case "RESERVATION_PARAMETERS_CHANGED":
+      return res.status(409).json({
+        error: "Payment requires reconciliation",
+        code: error.code,
+      });
+
+    default:
+      return res.status(500).json({
+        error: "Could not initialize payment reservation",
+      });
+  }
+}
+
+// ============================================================
+// 5. CHECKOUT ROUTER
+// ============================================================
 
 export function createStripeCheckoutRouter({
   stripe,
@@ -125,7 +252,7 @@ export function createStripeCheckoutRouter({
   const router = Router();
 
   // ==========================================================
-  // 1. CREATE ORDER AND CHECKOUT AUTHORIZATION TOKEN
+  // 5.1 CREATE ORDER AND CHECKOUT AUTHORIZATION TOKEN
   // ==========================================================
 
   router.post(
@@ -260,7 +387,7 @@ export function createStripeCheckoutRouter({
   );
 
   // ==========================================================
-  // 2. CREATE OR REUSE AUTHORIZED STRIPE CHECKOUT SESSION
+  // 5.2 CREATE OR REUSE AUTHORIZED STRIPE CHECKOUT SESSION
   // ==========================================================
 
   router.post(
@@ -279,6 +406,10 @@ export function createStripeCheckoutRouter({
       const { orderId, checkoutToken } = parsed.data;
 
       try {
+        // ----------------------------------------------------
+        // A. Retrieve order
+        // ----------------------------------------------------
+
         const params = new URLSearchParams({
           id: `eq.${orderId}`,
 
@@ -300,7 +431,7 @@ export function createStripeCheckoutRouter({
         const order = Array.isArray(orders) ? orders[0] : null;
 
         // ----------------------------------------------------
-        // 2.1 VERIFY CHECKOUT AUTHORIZATION
+        // B. Verify checkout authorization
         // ----------------------------------------------------
 
         if (
@@ -316,9 +447,6 @@ export function createStripeCheckoutRouter({
           });
         }
 
-        // Registered customers must also own the order.
-        // Guest orders are authorized through the secure token.
-
         if (
           order.customer_id !== null &&
           order.customer_id !== res.locals.customerId
@@ -329,7 +457,7 @@ export function createStripeCheckoutRouter({
         }
 
         // ----------------------------------------------------
-        // 2.2 VERIFY ORDER PAYMENT STATE
+        // C. Verify payment state
         // ----------------------------------------------------
 
         if (
@@ -341,8 +469,6 @@ export function createStripeCheckoutRouter({
           });
         }
 
-        // Keep SEK until Spanish-market localization.
-
         const amountInOre = Math.round(Number(order.total_price) * 100);
 
         if (!Number.isSafeInteger(amountInOre) || amountInOre < 100) {
@@ -352,91 +478,109 @@ export function createStripeCheckoutRouter({
         }
 
         // ----------------------------------------------------
-        // 2.3 CHECK FOR AN EXISTING STRIPE SESSION
+        // D. Reuse an existing payment session
         // ----------------------------------------------------
 
         const storedSession = await findStoredStripeSession(paymentDb, orderId);
 
         if (storedSession) {
-          const existingSession = await stripe.checkout.sessions.retrieve(
-            storedSession.session_id,
-          );
-
-          if (!isMatchingStripeSession(existingSession, orderId, amountInOre)) {
-            console.error("Existing Stripe session verification failed", {
-              orderId,
-            });
-
-            return res.status(409).json({
-              error: "Payment session verification failed",
-            });
-          }
-
-          if (
-            storedSession.status === "open" &&
-            isPayableStripeSession(existingSession)
-          ) {
-            return res.status(200).json({
-              sessionId: existingSession.id,
-              url: existingSession.url,
-            });
-          }
-
-          return res.status(409).json({
-            error: "Existing payment session is no longer available",
+          return await respondWithExistingSession({
+            stripe,
+            storedSession,
+            orderId,
+            amount: amountInOre,
+            res,
           });
         }
 
         // ----------------------------------------------------
-        // 2.4 CREATE STRIPE SESSION WITH IDEMPOTENCY
+        // E. Build immutable Stripe request parameters
+        // ----------------------------------------------------
+
+        const requestParameters = buildStripeRequestParameters({
+          orderId,
+          amount: amountInOre,
+          frontendOrigin,
+        });
+
+        // ----------------------------------------------------
+        // F. Persist reservation BEFORE contacting Stripe
+        // ----------------------------------------------------
+
+        const reservation = await reserveStripeCheckout({
+          paymentDb,
+          orderId,
+          requestParameters,
+        });
+
+        // ----------------------------------------------------
+        // G. Check whether another request already saved
+        //    the Stripe session while we were reserving
+        // ----------------------------------------------------
+
+        const concurrentSession = await findStoredStripeSession(
+          paymentDb,
+          orderId,
+        );
+
+        if (concurrentSession) {
+          return await respondWithExistingSession({
+            stripe,
+            storedSession: concurrentSession,
+            orderId,
+            amount: amountInOre,
+            res,
+          });
+        }
+
+        // ----------------------------------------------------
+        // H. Verify remaining reservation time
+        // ----------------------------------------------------
+
+        const remainingRetryTime =
+          Date.parse(reservation.retryUntil) - Date.now();
+
+        if (
+          !Number.isFinite(remainingRetryTime) ||
+          remainingRetryTime < MINIMUM_RETRY_TIME_MS
+        ) {
+          return res.status(409).json({
+            error: "Payment requires reconciliation",
+            code: "RESERVATION_EXPIRED",
+          });
+        }
+
+        // Recheck token expiration before the external call.
+
+        if (
+          !verifyCheckoutToken({
+            token: checkoutToken,
+            tokenHash: order.checkout_token_hash,
+            expiresAt: order.checkout_token_expires_at,
+          })
+        ) {
+          return res.status(403).json({
+            error: "Invalid or expired checkout authorization",
+          });
+        }
+
+        // ----------------------------------------------------
+        // I. Contact Stripe using persisted parameters
         // ----------------------------------------------------
 
         const session = await stripe.checkout.sessions.create(
+          reservation.requestParameters,
           {
-            mode: "payment",
+            idempotencyKey: reservation.idempotencyKey,
 
-            adaptive_pricing: {
-              enabled: false,
-            },
+            timeout: STRIPE_REQUEST_TIMEOUT_MS,
 
-            client_reference_id: orderId,
-
-            metadata: {
-              orderId,
-            },
-
-            line_items: [
-              {
-                price_data: {
-                  currency: CURRENCY,
-
-                  product_data: {
-                    name: `SururHome order ${orderId.slice(0, 8)}`,
-                  },
-
-                  unit_amount: amountInOre,
-                },
-
-                quantity: 1,
-              },
-            ],
-
-            success_url:
-              `${frontendOrigin}/checkout/success` +
-              "?session_id={CHECKOUT_SESSION_ID}",
-
-            cancel_url:
-              `${frontendOrigin}/checkout/cancel` +
-              `?order_id=${encodeURIComponent(orderId)}`,
-          },
-
-          {
-            idempotencyKey: createStripeIdempotencyKey(orderId),
+            maxNetworkRetries: 0,
           },
         );
 
         // ----------------------------------------------------
-        // 2.5 VERIFY THE CREATED SESSION
+        // J. Verify Stripe response
         // ----------------------------------------------------
 
         if (
@@ -447,13 +591,18 @@ export function createStripeCheckoutRouter({
         }
 
         // ----------------------------------------------------
-        // 2.6 PERSIST AND VERIFY SESSION OWNERSHIP
+        // K. Persist and verify the Stripe session
         // ----------------------------------------------------
 
-        await storeStripeSession(paymentDb, orderId, session.id);
+        const persistedSession = await storeStripeSession(
+          paymentDb,
+          orderId,
+          session.id,
+        );
 
-        // An idempotent response may contain an older session.
-        // Retrieve its current state before returning its URL.
+        // ----------------------------------------------------
+        // L. Retrieve authoritative Stripe session state
+        // ----------------------------------------------------
 
         const currentSession = await stripe.checkout.sessions.retrieve(
           session.id,
@@ -461,6 +610,7 @@ export function createStripeCheckoutRouter({
 
         if (
           !isMatchingStripeSession(currentSession, orderId, amountInOre) ||
+          persistedSession.status !== "open" ||
           !isPayableStripeSession(currentSession)
         ) {
           return res.status(409).json({
@@ -473,7 +623,30 @@ export function createStripeCheckoutRouter({
           url: currentSession.url,
         });
       } catch (error) {
-        // Never log checkout tokens, credentials or payment URLs.
+        // ----------------------------------------------------
+        // M. Handle reservation errors
+        // ----------------------------------------------------
+
+        if (error instanceof StripeReservationError) {
+          return respondWithReservationError(error, orderId, res);
+        }
+
+        // ----------------------------------------------------
+        // N. Handle concurrent Stripe idempotency requests
+        // ----------------------------------------------------
+
+        if (error?.code === "idempotency_key_in_use") {
+          res.setHeader("Retry-After", "2");
+
+          return res.status(503).json({
+            error: "Payment initialization is in progress",
+            code: "PAYMENT_INITIALIZATION_IN_PROGRESS",
+          });
+        }
+
+        // ----------------------------------------------------
+        // O. Handle unexpected failures safely
+        // ----------------------------------------------------
 
         console.error("Stripe Checkout creation failed", {
           orderId,
