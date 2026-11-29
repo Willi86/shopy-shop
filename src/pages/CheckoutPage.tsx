@@ -3,7 +3,11 @@ import { Link } from "react-router";
 
 import { useCart } from "../features/cart/useCart";
 import { createOrder, type ShippingMethod } from "../services/orderService";
-import { createStripeCheckout } from "../services/stripeCheckoutService";
+
+import {
+  createStripeCheckout,
+  saveCheckoutAuthorization,
+} from "../services/stripeCheckoutService";
 
 const API_URL = import.meta.env.VITE_API_URL || "http://localhost:3001";
 
@@ -175,8 +179,8 @@ function CheckoutPage() {
     setIsSubmitting(true);
 
     try {
-      // Always create a new order using the current form,
-      // cart and shipping selection. Never reuse a stale order.
+      // 1. Create the order and receive its checkout authorization.
+
       const currentOrder = await createOrder({
         customerName: `${firstName.trim()} ${lastName.trim()}`.trim(),
         customerEmail: email.trim(),
@@ -188,10 +192,31 @@ function CheckoutPage() {
         items,
       });
 
+      // 2. Create an authorized Stripe Checkout session.
+
       const checkout = await createStripeCheckout(currentOrder);
 
-      // Stripe handles payment and the signed webhook
-      // confirms the final payment status.
+      // 3. Preserve checkout authorization before leaving the website.
+      //
+      // The success page requires these credentials to securely
+      // verify payment after Stripe redirects the customer back.
+      //
+      // If session storage fails, this function throws and the
+      // customer is not redirected to Stripe.
+
+      saveCheckoutAuthorization({
+        orderId: currentOrder.orderId,
+        checkoutToken: currentOrder.checkoutToken,
+        sessionId: checkout.sessionId,
+      });
+
+      // 4. Redirect only after authorization has been saved.
+      //
+      // Stripe handles payment. The signed webhook confirms
+      // the final payment status in our backend.
+      //
+      // Do not clear the cart here.
+
       window.location.assign(checkout.url);
     } catch (error) {
       setSubmitError(

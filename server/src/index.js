@@ -14,6 +14,7 @@ import Stripe from "stripe";
 import { createStripeCheckoutRouter } from "./payments/stripeCheckoutRoutes.js";
 import { algoliasearch } from "algoliasearch";
 import { createSupplierRouter } from "./integrations/supplierRoutes.js";
+import { createStripeCheckoutStatusRouter } from "./payments/stripeCheckoutStatusRoutes.js";
 import {
   getServicePoints,
   getEstimatedDelivery,
@@ -1102,7 +1103,7 @@ app.post(
 );
 
 // ============================================================
-// 17. SECURE CHECKOUT AND STRIPE SESSION CREATION
+// 17. SECURE CHECKOUT AND STRIPE PAYMENT STATUS
 // ============================================================
 
 app.use(
@@ -1115,80 +1116,14 @@ app.use(
   }),
 );
 
-// ============================================================
-// 20. STRIPE CHECKOUT - VERIFY PAYMENT STATUS
-// ============================================================
-
-// Confirms both Stripe and Supabase report the payment as paid.
-
-app.get("/api/stripe/checkout/status", async (req, res) => {
-  try {
-    const sessionId = req.query.session_id;
-
-    if (typeof sessionId !== "string" || !sessionId.startsWith("cs_")) {
-      return res.status(400).json({
-        error: "Invalid Stripe Checkout session ID",
-      });
-    }
-
-    const session = await stripe.checkout.sessions.retrieve(sessionId);
-
-    const orderId = session.metadata?.orderId ?? session.client_reference_id;
-
-    if (!orderId) {
-      return res.status(400).json({
-        error: "Stripe session has no associated order",
-      });
-    }
-
-    const orders = await paymentDb(
-      `/rest/v1/orders?id=eq.${encodeURIComponent(orderId)}` +
-        "&select=id,total_price,payment_status,paid_at",
-      {
-        method: "GET",
-      },
-    );
-
-    const order = Array.isArray(orders) ? orders[0] : null;
-
-    if (!order) {
-      return res.status(404).json({
-        error: "Order not found",
-      });
-    }
-
-    const amountMatches =
-      session.currency === "sek" &&
-      session.amount_total === Math.round(Number(order.total_price) * 100);
-
-    if (!amountMatches) {
-      return res.status(409).json({
-        error: "Stripe payment amount does not match order",
-      });
-    }
-
-    return res.json({
-      orderId: order.id,
-
-      amount: Number(order.total_price),
-
-      currency: "sek",
-
-      status:
-        session.payment_status === "paid" && order.payment_status === "paid"
-          ? "paid"
-          : "pending",
-
-      paidAt: order.paid_at,
-    });
-  } catch (error) {
-    console.error("Stripe checkout status error:", error);
-
-    return res.status(500).json({
-      error: "Could not verify Stripe payment",
-    });
-  }
-});
+app.use(
+  "/api",
+  createStripeCheckoutStatusRouter({
+    stripe,
+    paymentDb,
+    optionalCustomer,
+  }),
+);
 
 // ============================================================
 // 21. GLOBAL ERROR HANDLER
