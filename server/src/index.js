@@ -1,5 +1,6 @@
 import "dotenv/config";
-import { sendOrderConfirmationSafely } from "./emails/orderConfirmation.js";
+import { createStripeWebhookRouter } from "./payments/stripeWebhookRoutes.js";
+import { startOrderConfirmationWorker } from "./emails/orderConfirmationWorker.js";
 // ============================================================
 // 1. IMPORTS
 // ============================================================
@@ -164,251 +165,19 @@ async function paymentDb(path, options = {}) {
   return data;
 }
 
-// Shared UUID validation schema
-const uuidSchema = z.string().uuid();
-
 // ============================================================
-// 7. STRIPE WEBHOOK
-// IMPORTANT: Must be registered before express.json()
+// 7. SECURE STRIPE WEBHOOK
+// Must be registered before express.json()
 // ============================================================
 
-// Stripe sends signed events.
-// The raw request body is required for signature verification.
-
-app.post(
-  "/api/stripe/webhook",
-  express.raw({
-    type: "application/json",
-    limit: "64kb",
+app.use(
+  "/api",
+  createStripeWebhookRouter({
+    stripe,
+    paymentDb,
+    webhookSecret: STRIPE_WEBHOOK_SECRET,
   }),
-  async (req, res) => {
-    const signature = req.get("stripe-signature");
-
-    if (!signature || !Buffer.isBuffer(req.body)) {
-      return res.status(400).json({
-        error: "Missing Stripe signature or raw request body",
-      });
-    }
-
-    let event;
-
-    try {
-      event = stripe.webhooks.constructEvent(
-        req.body,
-        signature,
-        STRIPE_WEBHOOK_SECRET,
-      );
-    } catch (error) {
-      console.error("Stripe signature verification failed:", error.message);
-
-      return res.status(400).json({
-        error: "Invalid Stripe webhook signature",
-      });
-    }
-
-    try {
-      // ------------------------------------------------------
-      // 7.1 Successful Stripe payment
-      // ------------------------------------------------------
-
-      if (
-        event.type === "checkout.session.completed" ||
-        event.type === "checkout.session.async_payment_succeeded"
-      ) {
-        const session = event.data.object;
-
-        if (session.payment_status !== "paid") {
-          return res.json({
-            received: true,
-            ignored: "Payment not completed",
-          });
-        }
-
-        const orderId =
-          session.metadata?.orderId ?? session.client_reference_id;
-
-        const parsedOrderId = uuidSchema.safeParse(orderId);
-
-        if (!parsedOrderId.success) {
-          console.error("Stripe event has invalid order ID:", event.id);
-
-          return res.status(400).json({
-            error: "Invalid order reference",
-          });
-        }
-
-        // Verify the paid amount against the database.
-        // Never trust an amount supplied by the frontend.
-        const params = new URLSearchParams({
-          id: `eq.${orderId}`,
-          select: "id,total_price,payment_status",
-          limit: "1",
-        });
-
-        const orders = await paymentDb(`/rest/v1/orders?${params}`);
-
-        const order = orders?.[0];
-
-        if (!order) {
-          return res.status(404).json({
-            error: "Order not found",
-          });
-        }
-
-        const expectedAmount = Math.round(Number(order.total_price) * 100);
-
-        if (
-          session.currency?.toLowerCase() !== "sek" ||
-          session.amount_total !== expectedAmount
-        ) {
-          console.error("Stripe payment amount mismatch:", {
-            eventId: event.id,
-            orderId,
-          });
-
-          return res.status(400).json({
-            error: "Payment amount or currency mismatch",
-          });
-        }
-
-        // The Supabase RPC handles payment processing.
-        // It also protects against duplicate processing.
-        const result = await paymentDb("/rest/v1/rpc/process_stripe_payment", {
-          method: "POST",
-          body: JSON.stringify({
-            p_order_id: orderId,
-            p_session_id: session.id,
-          }),
-        });
-
-        if (
-          result?.status === "stock_unavailable" ||
-          result?.status === "invalid_payment_state" ||
-          result?.status === "cancelled"
-        ) {
-          console.error("Stripe payment requires manual resolution:", {
-            eventId: event.id,
-            orderId,
-            sessionId: session.id,
-            result,
-          });
-
-          // Stripe has collected the payment.
-          // Returning 500 allows Stripe to retry.
-          // A refund or manual resolution may still be needed.
-          return res.status(500).json({
-            error: "Paid checkout requires manual resolution",
-          });
-        }
-
-        if (result?.status !== "paid" && result?.status !== "already_paid") {
-          throw new Error(
-            `Unexpected payment processing result: ${JSON.stringify(result)}`,
-          );
-        }
-
-        // Mark the Stripe session as completed.
-        await paymentDb(
-          `/rest/v1/stripe_checkout_sessions?session_id=eq.${encodeURIComponent(session.id)}`,
-          {
-            method: "PATCH",
-            headers: {
-              Prefer: "return=minimal",
-            },
-            body: JSON.stringify({
-              status: "complete",
-              updated_at: new Date().toISOString(),
-            }),
-          },
-        );
-        // Send the order confirmation (never throws, never blocks the order).
-        await sendOrderConfirmationSafely({ paymentDb, orderId });
-        return res.json({
-          received: true,
-          result,
-        });
-      }
-
-      // ------------------------------------------------------
-      // 7.2 Expired Stripe Checkout session
-      // ------------------------------------------------------
-
-      if (event.type === "checkout.session.expired") {
-        const session = event.data.object;
-
-        await paymentDb(
-          `/rest/v1/stripe_checkout_sessions?session_id=eq.${encodeURIComponent(session.id)}&status=eq.open`,
-          {
-            method: "PATCH",
-            headers: {
-              Prefer: "return=minimal",
-            },
-            body: JSON.stringify({
-              status: "expired",
-              updated_at: new Date().toISOString(),
-            }),
-          },
-        );
-
-        console.log("Stripe Checkout session expired:", {
-          sessionId: session.id,
-          orderId: session.metadata?.orderId ?? session.client_reference_id,
-        });
-
-        // Do not cancel the order automatically.
-        // Another Checkout session might still be active.
-        return res.json({
-          received: true,
-          expired: true,
-        });
-      }
-
-      // ------------------------------------------------------
-      // 7.3 Failed asynchronous Stripe payment
-      // ------------------------------------------------------
-
-      if (event.type === "checkout.session.async_payment_failed") {
-        const session = event.data.object;
-
-        await paymentDb(
-          `/rest/v1/stripe_checkout_sessions?session_id=eq.${encodeURIComponent(session.id)}&status=eq.open`,
-          {
-            method: "PATCH",
-            headers: {
-              Prefer: "return=minimal",
-            },
-            body: JSON.stringify({
-              status: "failed",
-              updated_at: new Date().toISOString(),
-            }),
-          },
-        );
-
-        console.log("Stripe asynchronous payment failed:", {
-          sessionId: session.id,
-          orderId: session.metadata?.orderId ?? session.client_reference_id,
-        });
-
-        return res.json({
-          received: true,
-          paymentFailed: true,
-        });
-      }
-
-      return res.json({
-        received: true,
-        ignored: event.type,
-      });
-    } catch (error) {
-      console.error("Stripe webhook processing failed:", error);
-
-      return res.status(500).json({
-        error: "Could not process Stripe webhook",
-      });
-    }
-  },
 );
-
 // ============================================================
 // 9. STANDARD JSON MIDDLEWARE
 // ============================================================
@@ -1158,7 +927,13 @@ export default app;
 
 // Start a local HTTP server only outside Vercel.
 if (!process.env.VERCEL) {
-  app.listen(PORT, () => {
-    console.log(`Shopy Shop API running on http://localhost:${PORT}`);
+  const server = app.listen(PORT, () => {
+    console.log(`SururHome API running on http://localhost:${PORT}`);
+
+    const stopWorker = startOrderConfirmationWorker({
+      paymentDb,
+    });
+
+    server.once("close", stopWorker);
   });
 }

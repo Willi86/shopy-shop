@@ -1,62 +1,170 @@
 import { z } from "zod";
 
-// This is the ONLY file that knows Resend's address and API key.
 const RESEND_EMAILS_URL = "https://api.resend.com/emails";
+const EMAIL_REQUEST_TIMEOUT_MS = 8000;
+
+const emailPayloadSchema = z.strictObject({
+  from: z.string().trim().min(1).max(500),
+  to: z.array(z.email()).min(1).max(50),
+  subject: z.string().min(1).max(998),
+  html: z.string().min(1),
+  text: z.string().min(1),
+});
+
+const idempotencyKeySchema = z.string().min(1).max(256);
 
 const resendResponseSchema = z.object({
   id: z.string().min(1),
 });
 
-/**
- * Sends one email through Resend.
- * Docs: https://resend.com/docs/api-reference/emails/send-email
- *
- * idempotencyKey makes sure the same key never sends twice
- * (Resend remembers keys for 24 hours):
- * https://resend.com/docs/dashboard/emails/idempotency-keys
- *
- * Throws on any failure. The caller decides what to do with it.
- */
-export async function sendEmail({ to, subject, html, text, idempotencyKey }) {
-  const apiKey = process.env.RESEND_API_KEY;
+export class EmailDeliveryError extends Error {
+  constructor(
+    message,
+    {
+      statusCode = null,
+      retryable = true,
+      code = "EMAIL_DELIVERY_FAILED",
+    } = {},
+  ) {
+    super(message);
+
+    this.name = "EmailDeliveryError";
+    this.statusCode = statusCode;
+    this.retryable = retryable;
+    this.code = code;
+  }
+}
+
+// ============================================================
+// 1. BUILD THE COMPLETE EMAIL PAYLOAD
+// ============================================================
+
+export function createEmailPayload({ to, subject, html, text }) {
   const from = process.env.EMAIL_FROM;
 
-  if (!apiKey || !from) {
-    throw new Error("Email is not configured (RESEND_API_KEY / EMAIL_FROM)");
+  if (!from) {
+    throw new EmailDeliveryError("Email sender is not configured", {
+      code: "EMAIL_SENDER_NOT_CONFIGURED",
+    });
   }
 
-  const response = await fetch(RESEND_EMAILS_URL, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${apiKey}`,
-      "Content-Type": "application/json",
-      "Idempotency-Key": idempotencyKey,
-    },
-    body: JSON.stringify({
-      from,
-      to: [to],
-      subject,
-      html,
-      text,
-    }),
-    signal: AbortSignal.timeout(8000),
+  return emailPayloadSchema.parse({
+    from,
+    to: Array.isArray(to) ? to : [to],
+    subject,
+    html,
+    text,
   });
+}
+
+// ============================================================
+// 2. VALIDATE A STORED EMAIL PAYLOAD
+// ============================================================
+
+export function validateEmailPayload(payload) {
+  return emailPayloadSchema.parse(payload);
+}
+
+// ============================================================
+// 3. SEND AN IMMUTABLE EMAIL PAYLOAD
+// ============================================================
+
+export async function sendPreparedEmail({ payload, idempotencyKey }) {
+  const apiKey = process.env.RESEND_API_KEY;
+
+  if (!apiKey) {
+    throw new EmailDeliveryError("Email provider is not configured", {
+      code: "EMAIL_PROVIDER_NOT_CONFIGURED",
+    });
+  }
+
+  const validatedPayload = validateEmailPayload(payload);
+
+  const validatedKey = idempotencyKeySchema.parse(idempotencyKey);
+
+  let response;
+
+  try {
+    response = await fetch(RESEND_EMAILS_URL, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        "Content-Type": "application/json",
+        "Idempotency-Key": validatedKey,
+      },
+      body: JSON.stringify(validatedPayload),
+      signal: AbortSignal.timeout(EMAIL_REQUEST_TIMEOUT_MS),
+    });
+  } catch {
+    throw new EmailDeliveryError("Email provider request failed or timed out", {
+      code: "EMAIL_NETWORK_ERROR",
+      retryable: true,
+    });
+  }
 
   let body = null;
 
   try {
     body = await response.json();
   } catch {
-    // Non-JSON response; handled below.
+    // Invalid provider response is handled below.
   }
+
+  // ==========================================================
+  // 4. HANDLE PROVIDER ERRORS
+  // ==========================================================
 
   if (!response.ok) {
-    const reason =
-      body && typeof body.message === "string" ? body.message : "unknown error";
+    const statusCode = response.status;
 
-    throw new Error(`Resend request failed: ${response.status} ${reason}`);
+    const retryable =
+      statusCode === 408 ||
+      statusCode === 409 ||
+      statusCode === 425 ||
+      statusCode === 429 ||
+      statusCode >= 500;
+
+    throw new EmailDeliveryError(`Email provider returned HTTP ${statusCode}`, {
+      statusCode,
+      retryable,
+      code: "EMAIL_PROVIDER_REJECTED",
+    });
   }
 
-  // Validate Resend's answer before using it.
-  return resendResponseSchema.parse(body);
+  // ==========================================================
+  // 5. VALIDATE SUCCESSFUL PROVIDER RESPONSE
+  // ==========================================================
+
+  const result = resendResponseSchema.safeParse(body);
+
+  if (!result.success) {
+    throw new EmailDeliveryError(
+      "Email provider returned an invalid success response",
+      {
+        statusCode: response.status,
+        retryable: true,
+        code: "EMAIL_RESPONSE_INVALID",
+      },
+    );
+  }
+
+  return result.data;
+}
+
+// ============================================================
+// 6. BACKWARD-COMPATIBLE EMAIL FUNCTION
+// ============================================================
+
+export async function sendEmail({ to, subject, html, text, idempotencyKey }) {
+  const payload = createEmailPayload({
+    to,
+    subject,
+    html,
+    text,
+  });
+
+  return sendPreparedEmail({
+    payload,
+    idempotencyKey,
+  });
 }
