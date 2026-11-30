@@ -1,131 +1,74 @@
-import { useEffect, useRef, useState } from "react";
-import { Link, useSearchParams } from "react-router";
+import { useEffect, useRef, useState, type ReactNode } from "react";
+
+import { Link, useNavigate, useSearchParams } from "react-router";
 
 import { useCart } from "../features/cart/useCart";
 
 import {
   getStripeCheckoutStatus,
+  getCheckoutAuthorization,
   clearCheckoutAuthorization,
   StripeCheckoutError,
-  type StripeCheckoutStatusResponse,
-  type StripePaymentStatus,
 } from "../services/stripeCheckoutService";
 
-const MAX_VERIFICATION_ATTEMPTS = 10;
+import {
+  createOrderAccess,
+  getOrderConfirmation,
+  OrderConfirmationError,
+  type OrderConfirmation,
+} from "../services/orderConfirmationService";
+
+import { completeCheckoutAttempt } from "../services/checkoutAttemptService";
+
+// ============================================================
+// 1. CONFIGURATION
+// ============================================================
+
 const VERIFICATION_INTERVAL_MS = 2500;
+
+const MAX_VERIFICATION_ATTEMPTS = 24;
+
 const REQUEST_TIMEOUT_MS = 30_000;
 
-// ============================================================
-// 1. TYPES
-// ============================================================
+const UUID_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-type StatusPresentation = {
-  title: string;
-  description: string;
-  label: string;
-  symbol: string;
-  containerClass: string;
-  iconClass: string;
-  textClass: string;
-};
-
-type VerificationState = {
-  payment: StripeCheckoutStatusResponse | null;
-  loading: boolean;
-  error: string | null;
-  authorizationFailed: boolean;
-};
+const SESSION_ID_PATTERN = /^cs_test_[a-zA-Z0-9]+$/;
 
 // ============================================================
-// 2. PAYMENT STATUS PRESENTATION
+// 2. TYPES
 // ============================================================
 
-const PAYMENT_PRESENTATIONS: Record<StripePaymentStatus, StatusPresentation> = {
-  paid: {
-    title: "Tack för din beställning!",
-    description:
-      "Din betalning har verifierats och beställningen är registrerad som betald.",
-    label: "Betald",
-    symbol: "✓",
-    containerClass: "border-emerald-200 bg-emerald-50",
-    iconClass: "bg-emerald-100 text-emerald-700",
-    textClass: "text-emerald-700",
-  },
+type ConfirmationSource =
+  | {
+      type: "stripe";
+      id: string;
+    }
+  | {
+      type: "order";
+      id: string;
+    };
 
-  pending: {
-    title: "Inväntar betalningsbekräftelse",
-    description:
-      "Din betalning har ännu inte bekräftats. Kontrollera status igen om en liten stund.",
-    label: "Inväntar betalning",
-    symbol: "…",
-    containerClass: "border-amber-200 bg-amber-50",
-    iconClass: "bg-amber-100 text-amber-700",
-    textClass: "text-amber-700",
-  },
-
-  processing: {
-    title: "Din betalning behandlas",
-    description:
-      "Betalningen håller på att verifieras. Beställningen är ännu inte slutligt bekräftad.",
-    label: "Behandlas",
-    symbol: "…",
-    containerClass: "border-blue-200 bg-blue-50",
-    iconClass: "bg-blue-100 text-blue-700",
-    textClass: "text-blue-700",
-  },
-
-  expired: {
-    title: "Betalningssessionen har gått ut",
-    description: "Den här betalningssessionen är inte längre tillgänglig.",
-    label: "Utgången",
-    symbol: "!",
-    containerClass: "border-amber-200 bg-amber-50",
-    iconClass: "bg-amber-100 text-amber-700",
-    textClass: "text-amber-700",
-  },
-
-  failed: {
-    title: "Betalningen kunde inte slutföras",
-    description:
-      "Betalningen är registrerad som misslyckad. Kontakta oss om du behöver hjälp.",
-    label: "Misslyckad",
-    symbol: "×",
-    containerClass: "border-red-200 bg-red-50",
-    iconClass: "bg-red-100 text-red-700",
-    textClass: "text-red-700",
-  },
-
-  cancelled: {
-    title: "Beställningen har avbrutits",
-    description: "Beställningen är registrerad som avbruten.",
-    label: "Avbruten",
-    symbol: "×",
-    containerClass: "border-slate-200 bg-slate-50",
-    iconClass: "bg-slate-200 text-slate-700",
-    textClass: "text-slate-700",
-  },
-
-  refunded: {
-    title: "Betalningen har återbetalats",
-    description: "Beställningen är registrerad som återbetald.",
-    label: "Återbetald",
-    symbol: "↶",
-    containerClass: "border-slate-200 bg-slate-50",
-    iconClass: "bg-slate-200 text-slate-700",
-    textClass: "text-slate-700",
-  },
-
-  partially_refunded: {
-    title: "Betalningen har delvis återbetalats",
-    description:
-      "En del av beställningens betalning är registrerad som återbetald.",
-    label: "Delvis återbetald",
-    symbol: "↶",
-    containerClass: "border-slate-200 bg-slate-50",
-    iconClass: "bg-slate-200 text-slate-700",
-    textClass: "text-slate-700",
-  },
-};
+type ConfirmationState =
+  | {
+      status: "loading";
+    }
+  | {
+      status: "confirmed";
+      order: OrderConfirmation;
+    }
+  | {
+      status: "pending";
+      orderId: string;
+    }
+  | {
+      status: "unavailable";
+      orderId?: string;
+    }
+  | {
+      status: "unsuccessful";
+      orderId: string;
+    };
 
 // ============================================================
 // 3. HELPERS
@@ -138,17 +81,6 @@ function formatPrice(amount: number): string {
   }).format(amount);
 }
 
-function formatDate(value: string): string {
-  return new Intl.DateTimeFormat("sv-SE", {
-    dateStyle: "long",
-    timeStyle: "short",
-  }).format(new Date(value));
-}
-
-function isWaitingForConfirmation(status: StripePaymentStatus): boolean {
-  return status === "pending" || status === "processing";
-}
-
 function wait(duration: number, signal: AbortSignal): Promise<void> {
   return new Promise((resolve) => {
     if (signal.aborted) {
@@ -158,7 +90,9 @@ function wait(duration: number, signal: AbortSignal): Promise<void> {
 
     function finish() {
       window.clearTimeout(timeout);
+
       signal.removeEventListener("abort", finish);
+
       resolve();
     }
 
@@ -170,511 +104,821 @@ function wait(duration: number, signal: AbortSignal): Promise<void> {
   });
 }
 
-function getVerificationError(error: unknown): string {
-  if (error instanceof StripeCheckoutError) {
-    if (error.statusCode === 403) {
-      return (
-        "Betalningsinformationen saknas eller har gått ut. " +
-        "Kontakta kundservice om du redan har genomfört betalningen."
-      );
-    }
-
-    if (error.statusCode === 400) {
-      return "Betalningssessionen är ogiltig.";
-    }
-
-    if (error.statusCode === 409) {
-      return (
-        "Betalningsinformationen kunde inte verifieras. " +
-        "Kontakta kundservice innan du försöker betala igen."
-      );
-    }
-
-    if (error.statusCode >= 500) {
-      return (
-        "Betalningsservern är tillfälligt otillgänglig. " +
-        "Försök igen om en liten stund."
-      );
-    }
-
-    return error.message;
-  }
-
-  if (error instanceof TypeError) {
+function isTemporaryError(error: unknown): boolean {
+  if (
+    error instanceof StripeCheckoutError ||
+    error instanceof OrderConfirmationError
+  ) {
     return (
-      "Kunde inte ansluta till betalningsservern. " +
-      "Kontrollera din internetanslutning och försök igen."
+      error.statusCode === 408 ||
+      error.statusCode === 429 ||
+      error.statusCode >= 500
     );
   }
-
-  if (error instanceof DOMException && error.name === "TimeoutError") {
-    return "Betalningsservern svarade inte i tid. Försök igen.";
-  }
-
-  return "Ett oväntat fel uppstod vid verifieringen.";
-}
-
-// ============================================================
-// 4. PAYMENT VERIFICATION COMPONENT
-// ============================================================
-
-function PaymentVerification({ sessionId }: { sessionId: string }) {
-  const { clearCart } = useCart();
-
-  const clearCartRef = useRef(clearCart);
-  const completedRef = useRef(false);
-
-  const [retryCount, setRetryCount] = useState(0);
-
-  const [verification, setVerification] = useState<VerificationState>({
-    payment: null,
-    loading: true,
-    error: null,
-    authorizationFailed: false,
-  });
-
-  // Keep the latest cart callback without restarting
-  // payment verification when the cart context changes.
-
-  useEffect(() => {
-    clearCartRef.current = clearCart;
-  }, [clearCart]);
-
-  // ==========================================================
-  // 4.1 SECURE PAYMENT VERIFICATION
-  // ==========================================================
-
-  useEffect(() => {
-    const controller = new AbortController();
-
-    async function verifyPayment() {
-      let latestPayment: StripeCheckoutStatusResponse | null = null;
-
-      try {
-        for (let attempt = 0; attempt < MAX_VERIFICATION_ATTEMPTS; attempt++) {
-          if (controller.signal.aborted) {
-            return;
-          }
-
-          // Cancel the request if the page unmounts or
-          // if the server takes too long to respond.
-
-          const requestSignal = AbortSignal.any([
-            controller.signal,
-            AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-          ]);
-
-          const result = await getStripeCheckoutStatus(
-            sessionId,
-            requestSignal,
-          );
-
-          if (controller.signal.aborted) {
-            return;
-          }
-
-          latestPayment = result;
-
-          // Only a verified paid response may clear the cart
-          // and remove checkout authorization.
-
-          if (result.status === "paid") {
-            if (!completedRef.current) {
-              completedRef.current = true;
-
-              try {
-                await clearCartRef.current();
-              } catch {
-                // A cart cleanup failure must never turn
-                // a confirmed payment into a payment error.
-                console.warn("Cart cleanup failed after confirmed payment.");
-              }
-
-              clearCheckoutAuthorization(sessionId);
-            }
-
-            if (!controller.signal.aborted) {
-              setVerification({
-                payment: result,
-                loading: false,
-                error: null,
-                authorizationFailed: false,
-              });
-            }
-
-            return;
-          }
-
-          // Terminal statuses do not require further polling.
-
-          if (!isWaitingForConfirmation(result.status)) {
-            setVerification({
-              payment: result,
-              loading: false,
-              error: null,
-              authorizationFailed: false,
-            });
-
-            return;
-          }
-
-          const hasMoreAttempts = attempt < MAX_VERIFICATION_ATTEMPTS - 1;
-
-          setVerification({
-            payment: result,
-            loading: hasMoreAttempts,
-            error: null,
-            authorizationFailed: false,
-          });
-
-          if (hasMoreAttempts) {
-            await wait(VERIFICATION_INTERVAL_MS, controller.signal);
-          }
-        }
-      } catch (error) {
-        if (controller.signal.aborted) {
-          return;
-        }
-
-        const authorizationFailed =
-          error instanceof StripeCheckoutError &&
-          (error.statusCode === 400 || error.statusCode === 403);
-
-        setVerification({
-          payment: latestPayment,
-          loading: false,
-          error: getVerificationError(error),
-          authorizationFailed,
-        });
-      }
-    }
-
-    void verifyPayment();
-
-    return () => {
-      controller.abort();
-    };
-  }, [sessionId, retryCount]);
-
-  // ==========================================================
-  // 4.2 MANUAL RETRY
-  // ==========================================================
-
-  function handleRetry() {
-    if (verification.loading || completedRef.current) {
-      return;
-    }
-
-    setVerification({
-      payment: null,
-      loading: true,
-      error: null,
-      authorizationFailed: false,
-    });
-
-    setRetryCount((previous) => previous + 1);
-  }
-
-  const { payment, loading, error, authorizationFailed } = verification;
-
-  // ==========================================================
-  // 4.3 LOADING STATE
-  // ==========================================================
-
-  if (loading) {
-    return (
-      <main className="mx-auto w-full max-w-3xl px-6 py-16">
-        <div
-          role="status"
-          aria-live="polite"
-          aria-busy="true"
-          className="rounded-3xl border border-slate-200 bg-white p-8 text-center shadow-sm sm:p-10"
-        >
-          <div
-            aria-hidden="true"
-            className="mx-auto h-12 w-12 animate-spin rounded-full border-4 border-slate-200 border-t-slate-950 motion-reduce:animate-none"
-          />
-
-          <h1 className="mt-6 text-2xl font-bold text-slate-950">
-            {payment?.status === "processing"
-              ? "Din betalning behandlas..."
-              : "Verifierar din betalning..."}
-          </h1>
-
-          <p className="mt-3 text-slate-600">
-            Vi kontrollerar betalningsstatus hos Stripe och inväntar bekräftelse
-            från vårt system.
-          </p>
-
-          <p className="mt-4 text-sm text-slate-500">
-            Stäng helst inte sidan medan verifieringen pågår. Du behöver inte
-            betala igen.
-          </p>
-
-          {payment && (
-            <div className="mt-6 rounded-2xl bg-slate-50 p-4">
-              <p className="text-sm text-slate-500">Orderbelopp</p>
-
-              <p className="mt-1 text-xl font-bold text-slate-950">
-                {formatPrice(payment.amount)}
-              </p>
-            </div>
-          )}
-        </div>
-      </main>
-    );
-  }
-
-  // ==========================================================
-  // 4.4 VERIFICATION ERROR
-  // ==========================================================
-
-  if (error || !payment) {
-    return (
-      <main className="mx-auto w-full max-w-3xl px-6 py-16">
-        <div
-          role="alert"
-          className="rounded-3xl border border-amber-200 bg-amber-50 p-8 text-center shadow-sm sm:p-10"
-        >
-          <div
-            aria-hidden="true"
-            className="mx-auto flex h-16 w-16 items-center justify-center rounded-full bg-amber-100 text-3xl font-bold text-amber-700"
-          >
-            !
-          </div>
-
-          <h1 className="mt-6 text-3xl font-bold text-slate-950">
-            Betalningen kunde inte bekräftas
-          </h1>
-
-          <p className="mt-4 text-slate-600">
-            {error ?? "Betalningsinformation saknas."}
-          </p>
-
-          <p className="mt-4 text-sm font-medium text-slate-700">
-            Detta betyder inte nödvändigtvis att betalningen har misslyckats.
-            Betala inte igen innan du har kontrollerat betalningsstatus.
-          </p>
-
-          {payment && (
-            <div className="mt-6 rounded-2xl border border-amber-200 bg-white p-5">
-              <p className="text-sm text-slate-500">Ordernummer</p>
-
-              <p className="mt-2 break-all font-mono text-sm font-semibold text-slate-950">
-                {payment.orderId}
-              </p>
-            </div>
-          )}
-
-          <div className="mt-8 flex flex-col justify-center gap-3 sm:flex-row">
-            {!authorizationFailed && (
-              <button
-                type="button"
-                onClick={handleRetry}
-                className="rounded-xl bg-slate-950 px-6 py-3 font-semibold text-white transition hover:bg-slate-800 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-slate-950"
-              >
-                Kontrollera igen
-              </button>
-            )}
-
-            <Link
-              to="/contact"
-              className="rounded-xl border border-slate-300 bg-white px-6 py-3 font-semibold text-slate-900 transition hover:bg-slate-50"
-            >
-              Kontakta kundservice
-            </Link>
-          </div>
-
-          <Link
-            to="/products"
-            className="mt-6 inline-block text-sm font-semibold text-slate-700 underline underline-offset-4"
-          >
-            Tillbaka till butiken
-          </Link>
-        </div>
-      </main>
-    );
-  }
-
-  // ==========================================================
-  // 4.5 VERIFIED PAYMENT STATUS
-  // ==========================================================
-
-  const presentation = PAYMENT_PRESENTATIONS[payment.status];
-
-  const isPaid = payment.status === "paid";
-
-  const canRetry = isWaitingForConfirmation(payment.status);
 
   return (
-    <main className="mx-auto w-full max-w-3xl px-6 py-16">
-      <div
-        className={`rounded-3xl border p-8 text-center shadow-sm sm:p-10 ${presentation.containerClass}`}
-      >
-        <div
-          aria-hidden="true"
-          className={`mx-auto flex h-16 w-16 items-center justify-center rounded-full text-3xl font-bold ${presentation.iconClass}`}
-        >
-          {presentation.symbol}
-        </div>
-
-        <p
-          className={`mt-6 text-sm font-bold uppercase tracking-[0.2em] ${presentation.textClass}`}
-        >
-          Stripe Checkout
-        </p>
-
-        <h1 className="mt-3 text-3xl font-bold text-slate-950">
-          {presentation.title}
-        </h1>
-
-        <p className="mt-4 text-slate-600">{presentation.description}</p>
-
-        <div className="mt-8 rounded-2xl border border-slate-200 bg-white p-6">
-          <p className="text-sm text-slate-500">Ordernummer</p>
-
-          <p className="mt-2 break-all font-mono text-sm font-semibold text-slate-950">
-            {payment.orderId}
-          </p>
-
-          <p className="mt-6 text-sm text-slate-500">
-            {isPaid ? "Betalt belopp" : "Orderbelopp"}
-          </p>
-
-          <p className="mt-2 text-3xl font-bold tabular-nums text-slate-950">
-            {formatPrice(payment.amount)}
-          </p>
-
-          <div className="mt-6 border-t border-slate-100 pt-5">
-            <p className="text-sm text-slate-500">Betalningsstatus</p>
-
-            <span
-              className={`mt-2 inline-flex items-center gap-2 rounded-full px-3 py-1.5 text-sm font-semibold ${presentation.iconClass}`}
-            >
-              <span
-                aria-hidden="true"
-                className="h-2 w-2 rounded-full bg-current"
-              />
-
-              {presentation.label}
-            </span>
-          </div>
-
-          {payment.paidAt && (
-            <p className="mt-4 text-sm text-slate-500">
-              Betaldatum: {formatDate(payment.paidAt)}
-            </p>
-          )}
-        </div>
-
-        {isPaid ? (
-          <p className="mt-6 text-sm text-slate-600">
-            Betalningen genomfördes i Stripes testläge. Inga riktiga pengar har
-            dragits.
-          </p>
-        ) : (
-          <p className="mt-6 text-sm text-slate-600">
-            Betala inte igen innan du har kontrollerat betalningsstatus.
-          </p>
-        )}
-
-        <div className="mt-8 flex flex-col justify-center gap-3 sm:flex-row">
-          {canRetry && (
-            <button
-              type="button"
-              onClick={handleRetry}
-              className="rounded-xl bg-slate-950 px-6 py-3 font-semibold text-white transition hover:bg-slate-800"
-            >
-              Kontrollera igen
-            </button>
-          )}
-
-          {isPaid ? (
-            <Link
-              to="/products"
-              className="rounded-xl bg-slate-950 px-6 py-3 font-semibold text-white transition hover:bg-slate-800"
-            >
-              Fortsätt handla
-            </Link>
-          ) : (
-            <Link
-              to="/contact"
-              className="rounded-xl border border-slate-300 bg-white px-6 py-3 font-semibold text-slate-900 transition hover:bg-slate-50"
-            >
-              Kontakta kundservice
-            </Link>
-          )}
-        </div>
-
-        {!isPaid && (
-          <Link
-            to="/products"
-            className="mt-6 inline-block text-sm font-semibold text-slate-700 underline underline-offset-4"
-          >
-            Tillbaka till butiken
-          </Link>
-        )}
-      </div>
-    </main>
+    error instanceof TypeError ||
+    (error instanceof DOMException && error.name === "TimeoutError")
   );
 }
 
 // ============================================================
-// 5. CHECKOUT SUCCESS PAGE
+// 4. SAFE CHECKOUT ATTEMPT COMPLETION
+// ============================================================
+
+function finalizeConfirmedCheckout(order: OrderConfirmation): void {
+  const hasConfirmedPayment =
+    order.paymentStatus === "paid" ||
+    order.paymentStatus === "refunded" ||
+    order.paymentStatus === "partially_refunded";
+
+  if (!hasConfirmedPayment) {
+    return;
+  }
+
+  try {
+    // Only remove the attempt associated with
+    // this specific confirmed order.
+
+    completeCheckoutAttempt(order.orderId);
+  } catch {
+    // Browser storage errors must never prevent
+    // the customer from seeing a confirmed order.
+
+    console.warn("Checkout attempt cleanup unavailable.");
+  }
+}
+
+// ============================================================
+// 5. SHARED PAGE LAYOUT
+// ============================================================
+
+function ConfirmationLayout({ children }: { children: ReactNode }) {
+  return (
+    <main className="min-h-[70vh] bg-[#FAF5F2] px-4 py-12 sm:px-6 sm:py-20">
+      <section className="mx-auto w-full max-w-xl">
+        <div className="rounded-3xl border border-[#E8DDD6] bg-white/80 px-6 py-10 text-center shadow-[0_8px_40px_rgba(58,53,49,0.04)] sm:px-12 sm:py-14">
+          <p className="text-xs font-medium tracking-[0.3em] text-[#756B65]">
+            SURURHOME
+          </p>
+
+          {children}
+        </div>
+      </section>
+    </main>
+  );
+}
+
+function ContinueShoppingLink() {
+  return (
+    <Link
+      to="/products"
+      className="flex min-h-13 w-full items-center justify-center rounded-xl bg-[#3A3531] px-6 py-3.5 text-sm font-semibold text-white transition-colors hover:bg-[#514943] focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[#3A3531]"
+    >
+      Fortsätt handla
+      <svg
+        aria-hidden="true"
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.7"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        className="ml-3 size-4"
+      >
+        <path d="M5 12h14" />
+
+        <path d="m12 5 7 7-7 7" />
+      </svg>
+    </Link>
+  );
+}
+
+function SupportLink() {
+  return (
+    <Link
+      to="/contact"
+      className="mt-6 inline-block text-sm text-[#756B65] underline decoration-[#CDB5B1] underline-offset-4 transition-colors hover:text-[#3A3531]"
+    >
+      Behöver du hjälp med din beställning?
+    </Link>
+  );
+}
+
+// ============================================================
+// 6. LOADING EXPERIENCE
+// ============================================================
+
+function LoadingConfirmation({ existingOrder }: { existingOrder: boolean }) {
+  return (
+    <ConfirmationLayout>
+      <div role="status" aria-live="polite" aria-busy="true">
+        <div
+          aria-hidden="true"
+          className="mx-auto mt-10 size-12 animate-spin rounded-full border-[3px] border-[#E8DDD6] border-t-[#756B65] motion-reduce:animate-none"
+        />
+
+        <h1 className="mt-8 text-2xl font-medium tracking-tight text-[#3A3531] sm:text-3xl">
+          {existingOrder ? "Din beställning" : "Slutför din beställning"}
+        </h1>
+
+        <p className="mx-auto mt-4 max-w-sm text-sm leading-7 text-[#756B65]">
+          {existingOrder
+            ? "Ett ögonblick, vi hämtar din beställning."
+            : "Ett ögonblick, vi förbereder din orderbekräftelse."}
+        </p>
+      </div>
+    </ConfirmationLayout>
+  );
+}
+
+// ============================================================
+// 7. CONFIRMED ORDER
+// ============================================================
+
+function ConfirmedOrder({ order }: { order: OrderConfirmation }) {
+  const isPaid = order.paymentStatus === "paid";
+
+  const isRefunded = order.paymentStatus === "refunded";
+
+  const isCancelled = order.orderStatus === "cancelled";
+
+  const title = isRefunded
+    ? "Din återbetalning"
+    : isCancelled
+      ? "Din beställning har avbrutits"
+      : isPaid
+        ? "Tack för din beställning!"
+        : "Din beställning";
+
+  const description = isRefunded
+    ? "Betalningen för din beställning har återbetalats."
+    : isCancelled
+      ? "Beställningen är avbruten. Kontakta oss om du har några frågor."
+      : isPaid
+        ? "Din beställning är bekräftad. Vi ser fram emot att förbereda den åt dig."
+        : "En del av betalningen för din beställning har återbetalats.";
+
+  const paymentLabel = isRefunded
+    ? "Återbetald"
+    : isPaid
+      ? "Bekräftad"
+      : "Delvis återbetald";
+
+  const showSuccessIcon = isPaid && !isCancelled;
+
+  return (
+    <ConfirmationLayout>
+      <div
+        aria-hidden="true"
+        className={`mx-auto mt-8 flex size-20 items-center justify-center rounded-full ${
+          showSuccessIcon
+            ? "bg-[#C7D0C5] text-[#3A3531]"
+            : "bg-[#E8DDD6] text-[#756B65]"
+        }`}
+      >
+        {showSuccessIcon ? (
+          <svg
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.5"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            className="size-10"
+          >
+            <path d="m5 12 4 4L19 6" />
+          </svg>
+        ) : (
+          <svg
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.5"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            className="size-9"
+          >
+            <path d="M7 7h10" />
+
+            <path d="M7 12h10" />
+
+            <path d="M7 17h6" />
+
+            <rect x="3" y="3" width="18" height="18" rx="3" />
+          </svg>
+        )}
+      </div>
+
+      <h1 className="mt-7 text-3xl font-medium tracking-tight text-[#3A3531] sm:text-4xl">
+        {title}
+      </h1>
+
+      <p className="mx-auto mt-4 max-w-sm text-sm leading-7 text-[#756B65] sm:text-base">
+        {description}
+      </p>
+
+      {/* Order summary */}
+
+      <div className="mt-9 rounded-2xl border border-[#E8DDD6] bg-[#FAF5F2]/60 p-5 text-left sm:p-6">
+        <dl>
+          <div>
+            <dt className="text-xs font-medium uppercase tracking-wider text-[#756B65]">
+              Ordernummer
+            </dt>
+
+            <dd className="mt-2 break-all text-sm font-medium leading-6 text-[#3A3531]">
+              {order.orderId}
+            </dd>
+          </div>
+
+          <div className="mt-5 flex items-center justify-between gap-4 border-t border-[#E8DDD6] pt-5">
+            <dt className="text-sm font-medium text-[#3A3531]">
+              {isPaid ? "Totalt" : "Ursprungligt orderbelopp"}
+            </dt>
+
+            <dd className="text-xl font-semibold tabular-nums text-[#3A3531]">
+              {formatPrice(order.amount)}
+            </dd>
+          </div>
+
+          <div className="mt-4 flex items-center justify-between gap-4">
+            <dt className="text-sm text-[#756B65]">Betalning</dt>
+
+            <dd
+              className={`flex items-center gap-2 text-sm font-medium ${
+                isPaid ? "text-[#52735B]" : "text-[#756B65]"
+              }`}
+            >
+              {isPaid && (
+                <svg
+                  aria-hidden="true"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  className="size-4"
+                >
+                  <path d="m5 12 4 4L19 6" />
+                </svg>
+              )}
+
+              {paymentLabel}
+            </dd>
+          </div>
+        </dl>
+      </div>
+
+      <div className="mt-8">
+        <ContinueShoppingLink />
+      </div>
+
+      <SupportLink />
+
+      <p className="mt-8 border-t border-[#E8DDD6] pt-6 text-xs leading-6 tracking-wide text-[#756B65]">
+        Tack för att du handlar hos SururHome.
+      </p>
+    </ConfirmationLayout>
+  );
+}
+
+// ============================================================
+// 8. EXCEPTIONAL ORDER STATES
+// ============================================================
+
+function OrderNotice({
+  status,
+  orderId,
+}: {
+  status: "pending" | "unavailable" | "unsuccessful";
+  orderId?: string;
+}) {
+  const content = {
+    pending: {
+      title: "Vi har tagit emot din beställning",
+
+      description:
+        "Din beställning inväntar slutlig bekräftelse. Du får en orderbekräftelse via e-post när betalningen är klar.",
+    },
+
+    unavailable: {
+      title: "Din beställning",
+
+      description:
+        "Orderinformationen är inte tillgänglig just nu. Vi hjälper dig gärna om du har några frågor.",
+    },
+
+    unsuccessful: {
+      title: "Beställningen slutfördes inte",
+
+      description:
+        "Din betalning kunde inte slutföras. Du kan återvända till din varukorg eller kontakta oss för hjälp.",
+    },
+  }[status];
+
+  return (
+    <ConfirmationLayout>
+      <div
+        aria-hidden="true"
+        className="mx-auto mt-8 flex size-16 items-center justify-center rounded-full bg-[#E8DDD6] text-[#756B65]"
+      >
+        <svg
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="1.5"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          className="size-8"
+        >
+          <circle cx="12" cy="12" r="9" />
+
+          <path d="M12 8v4l3 2" />
+        </svg>
+      </div>
+
+      <h1 className="mt-7 text-2xl font-medium tracking-tight text-[#3A3531] sm:text-3xl">
+        {content.title}
+      </h1>
+
+      <p className="mx-auto mt-4 max-w-sm text-sm leading-7 text-[#756B65]">
+        {content.description}
+      </p>
+
+      {orderId && (
+        <div className="mt-6 rounded-xl border border-[#E8DDD6] bg-[#FAF5F2] p-4">
+          <p className="text-xs uppercase tracking-wider text-[#756B65]">
+            Ordernummer
+          </p>
+
+          <p className="mt-2 break-all text-sm font-medium text-[#3A3531]">
+            {orderId}
+          </p>
+        </div>
+      )}
+
+      <div className="mt-8">
+        {status === "unsuccessful" ? (
+          <Link
+            to="/cart"
+            className="flex min-h-13 w-full items-center justify-center rounded-xl bg-[#3A3531] px-6 py-3.5 text-sm font-semibold text-white transition-colors hover:bg-[#514943]"
+          >
+            Tillbaka till varukorgen
+          </Link>
+        ) : (
+          <ContinueShoppingLink />
+        )}
+      </div>
+
+      <SupportLink />
+    </ConfirmationLayout>
+  );
+}
+
+// ============================================================
+// 9. BACKGROUND ORDER VERIFICATION
+// ============================================================
+
+function OrderVerification({ source }: { source: ConfirmationSource }) {
+  const navigate = useNavigate();
+
+  const { refreshCart } = useCart();
+
+  const navigateRef = useRef(navigate);
+
+  const refreshCartRef = useRef(refreshCart);
+
+  const [state, setState] = useState<ConfirmationState>({
+    status: "loading",
+  });
+
+  const sourceType = source.type;
+
+  const sourceId = source.id;
+
+  useEffect(() => {
+    navigateRef.current = navigate;
+  }, [navigate]);
+
+  useEffect(() => {
+    refreshCartRef.current = refreshCart;
+  }, [refreshCart]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+
+    const { signal } = controller;
+
+    let knownOrderId: string | undefined =
+      sourceType === "order" ? sourceId : undefined;
+
+    // --------------------------------------------------------
+    // A. Refresh cart without deleting anything
+    // --------------------------------------------------------
+
+    async function refreshConfirmedCart() {
+      try {
+        await refreshCartRef.current();
+      } catch {
+        console.warn("Cart refresh unavailable after confirmation.");
+      }
+    }
+
+    // --------------------------------------------------------
+    // B. Display verified persistent order
+    // --------------------------------------------------------
+
+    function displayConfirmedOrder(order: OrderConfirmation): void {
+      if (signal.aborted) {
+        return;
+      }
+
+      // Cleanup is independent of the UI.
+      // Storage failure cannot interrupt confirmation.
+
+      finalizeConfirmedCheckout(order);
+
+      setState({
+        status: "confirmed",
+        order,
+      });
+
+      if (order.paymentStatus === "paid") {
+        void refreshConfirmedCart();
+      }
+    }
+
+    // --------------------------------------------------------
+    // C. Open persistent order confirmation
+    // --------------------------------------------------------
+
+    async function openConfirmation(
+      sessionId: string,
+      order: OrderConfirmation,
+    ) {
+      if (signal.aborted) {
+        return;
+      }
+
+      // Persistent order access has already been
+      // verified by getOrderConfirmation().
+
+      finalizeConfirmedCheckout(order);
+
+      // Display the verified confirmation immediately.
+
+      setState({
+        status: "confirmed",
+        order,
+      });
+
+      // Replace the temporary Stripe URL with
+      // the persistent order confirmation URL.
+
+      await navigateRef.current(
+        `/checkout/success?order_id=${encodeURIComponent(order.orderId)}`,
+        {
+          replace: true,
+        },
+      );
+
+      // Temporary credentials are no longer required.
+
+      clearCheckoutAuthorization(sessionId);
+    }
+
+    // --------------------------------------------------------
+    // D. Main verification process
+    // --------------------------------------------------------
+
+    async function verifyOrder() {
+      try {
+        // ====================================================
+        // EXISTING PERSISTENT CONFIRMATION
+        // ====================================================
+
+        if (sourceType === "order") {
+          const order = await getOrderConfirmation(sourceId, signal);
+
+          if (signal.aborted) {
+            return;
+          }
+
+          if (order.orderId !== sourceId) {
+            throw new Error("Order confirmation mismatch");
+          }
+
+          displayConfirmedOrder(order);
+
+          return;
+        }
+
+        // ====================================================
+        // INITIAL RETURN FROM STRIPE CHECKOUT
+        // ====================================================
+
+        const sessionId = sourceId;
+
+        const authorization = getCheckoutAuthorization(sessionId);
+
+        if (!authorization) {
+          setState({
+            status: "unavailable",
+          });
+
+          return;
+        }
+
+        knownOrderId = authorization.orderId;
+
+        // ====================================================
+        // RECOVER EXISTING PERSISTENT ACCESS
+        // ====================================================
+
+        try {
+          const existingOrder = await getOrderConfirmation(
+            authorization.orderId,
+            signal,
+          );
+
+          if (signal.aborted) {
+            return;
+          }
+
+          if (existingOrder.orderId !== authorization.orderId) {
+            throw new Error("Order confirmation mismatch");
+          }
+
+          await openConfirmation(sessionId, existingOrder);
+
+          return;
+        } catch (error) {
+          if (signal.aborted) {
+            return;
+          }
+
+          const missingAccess =
+            error instanceof OrderConfirmationError && error.statusCode === 403;
+
+          if (!missingAccess && !isTemporaryError(error)) {
+            throw error;
+          }
+        }
+
+        // ====================================================
+        // AUTOMATIC PAYMENT VERIFICATION
+        // ====================================================
+
+        let receivedPendingStatus = false;
+
+        for (let attempt = 0; attempt < MAX_VERIFICATION_ATTEMPTS; attempt++) {
+          if (signal.aborted) {
+            return;
+          }
+
+          try {
+            const requestSignal = AbortSignal.any([
+              signal,
+
+              AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+            ]);
+
+            const payment = await getStripeCheckoutStatus(
+              sessionId,
+              requestSignal,
+            );
+
+            if (signal.aborted) {
+              return;
+            }
+
+            if (payment.orderId !== authorization.orderId) {
+              throw new Error("Payment authorization mismatch");
+            }
+
+            // ------------------------------------------------
+            // CONFIRMED PAYMENT
+            // ------------------------------------------------
+
+            if (payment.status === "paid") {
+              await createOrderAccess(
+                authorization.orderId,
+                authorization.checkoutToken,
+                signal,
+              );
+
+              if (signal.aborted) {
+                return;
+              }
+
+              const order = await getOrderConfirmation(
+                authorization.orderId,
+                signal,
+              );
+
+              if (signal.aborted) {
+                return;
+              }
+
+              if (order.orderId !== authorization.orderId) {
+                throw new Error("Order confirmation mismatch");
+              }
+
+              await openConfirmation(sessionId, order);
+
+              return;
+            }
+
+            // ------------------------------------------------
+            // PAYMENT NOT COMPLETED
+            // ------------------------------------------------
+
+            if (
+              payment.status === "expired" ||
+              payment.status === "failed" ||
+              payment.status === "cancelled"
+            ) {
+              // Preserve the checkout attempt.
+              // Do not automatically create another order.
+
+              setState({
+                status: "unsuccessful",
+
+                orderId: payment.orderId,
+              });
+
+              return;
+            }
+
+            // ------------------------------------------------
+            // PREVIOUSLY REFUNDED PAYMENT
+            // ------------------------------------------------
+
+            if (
+              payment.status === "refunded" ||
+              payment.status === "partially_refunded"
+            ) {
+              setState({
+                status: "unavailable",
+
+                orderId: payment.orderId,
+              });
+
+              return;
+            }
+
+            // ------------------------------------------------
+            // PENDING OR PROCESSING
+            // ------------------------------------------------
+
+            receivedPendingStatus = true;
+          } catch (error) {
+            if (signal.aborted) {
+              return;
+            }
+
+            // Temporary network and server failures
+            // are retried silently.
+
+            if (!isTemporaryError(error)) {
+              throw error;
+            }
+          }
+
+          if (attempt < MAX_VERIFICATION_ATTEMPTS - 1) {
+            await wait(VERIFICATION_INTERVAL_MS, signal);
+          }
+        }
+
+        // ====================================================
+        // DELAYED CONFIRMATION
+        // ====================================================
+
+        if (!signal.aborted) {
+          if (receivedPendingStatus) {
+            setState({
+              status: "pending",
+
+              orderId: authorization.orderId,
+            });
+          } else {
+            setState({
+              status: "unavailable",
+
+              orderId: authorization.orderId,
+            });
+          }
+        }
+      } catch {
+        if (signal.aborted) {
+          return;
+        }
+
+        // Never expose internal errors, credentials,
+        // Stripe responses or network exceptions.
+
+        console.warn("Order confirmation could not be retrieved.");
+
+        setState((currentState) => {
+          // A navigation or cleanup error must not
+          // replace an already verified confirmation.
+
+          if (currentState.status === "confirmed") {
+            return currentState;
+          }
+
+          return {
+            status: "unavailable",
+
+            orderId: knownOrderId,
+          };
+        });
+      }
+    }
+
+    void verifyOrder();
+
+    return () => {
+      controller.abort();
+    };
+  }, [sourceType, sourceId]);
+
+  // ==========================================================
+  // 10. RENDER CURRENT STATE
+  // ==========================================================
+
+  if (state.status === "loading") {
+    return <LoadingConfirmation existingOrder={sourceType === "order"} />;
+  }
+
+  if (state.status === "confirmed") {
+    return <ConfirmedOrder order={state.order} />;
+  }
+
+  return <OrderNotice status={state.status} orderId={state.orderId} />;
+}
+
+// ============================================================
+// 11. CHECKOUT SUCCESS PAGE
 // ============================================================
 
 function CheckoutSuccessPage() {
   const [searchParams] = useSearchParams();
 
-  const sessionId = searchParams.get("session_id");
+  const orderIds = searchParams.getAll("order_id");
 
-  if (!sessionId) {
+  const sessionIds = searchParams.getAll("session_id");
+
+  const orderId = orderIds[0];
+
+  const sessionId = sessionIds[0];
+
+  // ==========================================================
+  // PERSISTENT ORDER CONFIRMATION
+  // ==========================================================
+
+  if (
+    orderIds.length === 1 &&
+    sessionIds.length === 0 &&
+    orderId &&
+    UUID_PATTERN.test(orderId)
+  ) {
     return (
-      <main className="mx-auto w-full max-w-3xl px-6 py-16">
-        <div
-          role="alert"
-          className="rounded-3xl border border-amber-200 bg-amber-50 p-8 text-center shadow-sm sm:p-10"
-        >
-          <div
-            aria-hidden="true"
-            className="mx-auto flex h-16 w-16 items-center justify-center rounded-full bg-amber-100 text-3xl font-bold text-amber-700"
-          >
-            !
-          </div>
-
-          <h1 className="mt-6 text-3xl font-bold text-slate-950">
-            Betalningssession saknas
-          </h1>
-
-          <p className="mt-4 text-slate-600">
-            Vi kunde inte hitta betalningssessionen i adressen.
-          </p>
-
-          <p className="mt-3 text-sm text-slate-600">
-            Kontakta kundservice om du redan har genomfört en betalning.
-          </p>
-
-          <div className="mt-8 flex flex-col justify-center gap-3 sm:flex-row">
-            <Link
-              to="/contact"
-              className="rounded-xl bg-slate-950 px-6 py-3 font-semibold text-white transition hover:bg-slate-800"
-            >
-              Kontakta kundservice
-            </Link>
-
-            <Link
-              to="/products"
-              className="rounded-xl border border-slate-300 bg-white px-6 py-3 font-semibold text-slate-900 transition hover:bg-slate-50"
-            >
-              Tillbaka till butiken
-            </Link>
-          </div>
-        </div>
-      </main>
+      <OrderVerification
+        key={`order:${orderId}`}
+        source={{
+          type: "order",
+          id: orderId,
+        }}
+      />
     );
   }
 
-  return <PaymentVerification key={sessionId} sessionId={sessionId} />;
+  // ==========================================================
+  // INITIAL STRIPE RETURN
+  // ==========================================================
+
+  if (
+    sessionIds.length === 1 &&
+    orderIds.length === 0 &&
+    sessionId &&
+    sessionId.length <= 255 &&
+    SESSION_ID_PATTERN.test(sessionId)
+  ) {
+    return (
+      <OrderVerification
+        key={`stripe:${sessionId}`}
+        source={{
+          type: "stripe",
+          id: sessionId,
+        }}
+      />
+    );
+  }
+
+  return <OrderNotice status="unavailable" />;
 }
 
 export default CheckoutSuccessPage;

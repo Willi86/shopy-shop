@@ -9,47 +9,99 @@ import type { Product } from "../types/product";
 function ProductDetailsPage() {
   const { id } = useParams();
 
-  const { addToCart } = useCart();
+  const { addToCart, isHydrated, synchronizationError } = useCart();
+
   const { showToast } = useToast();
 
   const [product, setProduct] = useState<Product | null>(null);
+
   const [isLoading, setIsLoading] = useState(true);
+
   const [error, setError] = useState<string | null>(null);
 
+  const isCartLoading = !isHydrated && !synchronizationError;
+
+  const isCartUnavailable = synchronizationError !== null;
+
+  const isAddToCartDisabled =
+    !product || product.stock <= 0 || !isHydrated || isCartUnavailable;
+
+  const buttonLabel =
+    !product || product.stock <= 0
+      ? "Slut i lager"
+      : isCartUnavailable
+        ? "Varukorg ej tillgänglig"
+        : isCartLoading
+          ? "Laddar varukorgen..."
+          : "Lägg i varukorg";
+
+  // ==========================================================
+  // 1. LOAD PRODUCT
+  // ==========================================================
+
   useEffect(() => {
+    let cancelled = false;
+
     async function loadProduct() {
       if (!id) {
+        setProduct(null);
         setError("Produkten kunde inte hittas.");
         setIsLoading(false);
         return;
       }
 
-      try {
-        setError(null);
+      setIsLoading(true);
+      setError(null);
+      setProduct(null);
 
+      try {
         const data = await getProductById(id);
 
-        setProduct(data);
+        if (!cancelled) {
+          setProduct(data);
+        }
       } catch (error) {
-        setError(
-          error instanceof Error
-            ? error.message
-            : "Produkten kunde inte laddas.",
-        );
+        if (!cancelled) {
+          setError(
+            error instanceof Error
+              ? error.message
+              : "Produkten kunde inte laddas.",
+          );
+        }
       } finally {
-        setIsLoading(false);
+        if (!cancelled) {
+          setIsLoading(false);
+        }
       }
     }
 
     void loadProduct();
+
+    return () => {
+      cancelled = true;
+    };
   }, [id]);
 
+  // ==========================================================
+  // 2. ADD PRODUCT TO CART
+  // ==========================================================
+
   function handleAddToCart() {
-    if (!product) {
+    if (!product || isAddToCartDisabled) {
       return;
     }
 
     const result = addToCart(product);
+
+    if (result === "not-ready") {
+      showToast({
+        title: "Varukorgen är inte redo",
+        description: "Vänta tills varukorgen har laddats och försök igen.",
+        variant: "info",
+      });
+
+      return;
+    }
 
     if (result === "out-of-stock") {
       showToast({
@@ -75,21 +127,34 @@ function ProductDetailsPage() {
       return;
     }
 
-    showToast({
-      title: "Tillagd i varukorgen",
-      description: `${product.name} har lagts till.`,
-      variant: "success",
-      action: {
-        label: "Visa varukorg",
-        to: "/cart",
-      },
-    });
+    if (result === "added") {
+      showToast({
+        title: "Tillagd i varukorgen",
+        description: `${product.name} har lagts till.`,
+        variant: "success",
+        action: {
+          label: "Visa varukorg",
+          to: "/cart",
+        },
+      });
+    }
   }
+
+  // ==========================================================
+  // 3. PRODUCT LOADING STATE
+  // ==========================================================
 
   if (isLoading) {
     return (
-      <main className="mx-auto max-w-7xl px-6 py-12">
-        <div className="grid animate-pulse gap-10 lg:grid-cols-2">
+      <main
+        aria-busy="true"
+        aria-label="Laddar produkt"
+        className="mx-auto max-w-7xl px-6 py-12"
+      >
+        <div
+          aria-hidden="true"
+          className="grid animate-pulse gap-10 motion-reduce:animate-none lg:grid-cols-2"
+        >
           <div className="aspect-4/3 rounded-4xl bg-slate-200" />
 
           <div className="space-y-5 py-4">
@@ -103,6 +168,10 @@ function ProductDetailsPage() {
       </main>
     );
   }
+
+  // ==========================================================
+  // 4. PRODUCT ERROR STATE
+  // ==========================================================
 
   if (error || !product) {
     return (
@@ -127,6 +196,10 @@ function ProductDetailsPage() {
     );
   }
 
+  // ==========================================================
+  // 5. PRODUCT DETAILS
+  // ==========================================================
+
   return (
     <main className="mx-auto max-w-7xl px-6 py-10 lg:py-16">
       <nav
@@ -140,7 +213,7 @@ function ProductDetailsPage() {
           Hem
         </Link>
 
-        <span>/</span>
+        <span aria-hidden="true">/</span>
 
         <Link
           to="/products"
@@ -149,9 +222,11 @@ function ProductDetailsPage() {
           Produkter
         </Link>
 
-        <span>/</span>
+        <span aria-hidden="true">/</span>
 
-        <span className="truncate text-slate-950">{product.name}</span>
+        <span aria-current="page" className="truncate text-slate-950">
+          {product.name}
+        </span>
       </nav>
 
       <div className="grid items-start gap-10 lg:grid-cols-2 lg:gap-16">
@@ -205,12 +280,43 @@ function ProductDetailsPage() {
 
           <button
             type="button"
-            disabled={product.stock === 0}
+            disabled={isAddToCartDisabled}
+            aria-busy={isCartLoading}
             onClick={handleAddToCart}
-            className="mt-8 w-full rounded-2xl bg-slate-950 px-6 py-4 text-base font-semibold text-white shadow-sm transition-[background-color,transform,box-shadow] duration-150 hover:bg-slate-800 hover:shadow-md active:scale-[0.98] active:bg-black focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-950 focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:bg-slate-300 disabled:shadow-none disabled:active:scale-100 sm:w-auto"
+            className="mt-8 inline-flex min-h-14 w-full items-center justify-center gap-3 rounded-2xl bg-slate-950 px-6 py-4 text-base font-semibold text-white shadow-sm transition-[background-color,transform,box-shadow] duration-150 hover:bg-slate-800 hover:shadow-md active:scale-[0.98] active:bg-black focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-950 focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:bg-slate-300 disabled:shadow-none disabled:active:scale-100 sm:w-auto"
           >
-            Lägg i varukorg
+            {isCartLoading && product.stock > 0 && (
+              <span
+                aria-hidden="true"
+                className="size-5 shrink-0 animate-spin rounded-full border-2 border-current border-r-transparent motion-reduce:animate-none"
+              />
+            )}
+
+            {buttonLabel}
           </button>
+
+          {isCartUnavailable && (
+            <div
+              role="alert"
+              className="mt-4 rounded-xl border border-red-200 bg-red-50 p-4"
+            >
+              <p className="text-sm font-semibold text-red-800">
+                Varukorgen kunde inte synkroniseras
+              </p>
+
+              <p className="mt-1 text-sm leading-6 text-red-700">
+                {synchronizationError}
+              </p>
+
+              <button
+                type="button"
+                onClick={() => window.location.reload()}
+                className="mt-3 rounded-lg border border-red-200 bg-white px-4 py-2 text-sm font-semibold text-red-800 transition-colors hover:bg-red-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-700 focus-visible:ring-offset-2"
+              >
+                Ladda om sidan
+              </button>
+            </div>
+          )}
 
           <div className="mt-8 grid gap-4 border-t border-slate-200 pt-8 sm:grid-cols-3">
             <div>
@@ -232,7 +338,7 @@ function ProductDetailsPage() {
             <div>
               <p className="text-sm font-bold text-slate-950">Unik design</p>
 
-              <p className="mt-1 text-sm text-slate-500">Priamos 3D Lab</p>
+              <p className="mt-1 text-sm text-slate-500">SururHome</p>
             </div>
           </div>
         </section>

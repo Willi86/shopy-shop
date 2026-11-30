@@ -16,6 +16,7 @@ import { createStripeCheckoutRouter } from "./payments/stripeCheckoutRoutes.js";
 import { algoliasearch } from "algoliasearch";
 import { createSupplierRouter } from "./integrations/supplierRoutes.js";
 import { createStripeCheckoutStatusRouter } from "./payments/stripeCheckoutStatusRoutes.js";
+import { createOrderConfirmationRouter } from "./orders/orderConfirmationRoutes.js";
 import {
   getServicePoints,
   getEstimatedDelivery,
@@ -889,6 +890,14 @@ app.use(
   "/api",
   createStripeCheckoutStatusRouter({
     stripe,
+    paymentDb,
+    optionalCustomer,
+  }),
+);
+
+app.use(
+  "/api",
+  createOrderConfirmationRouter({
     paymentDb,
     optionalCustomer,
   }),

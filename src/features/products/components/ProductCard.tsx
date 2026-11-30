@@ -10,11 +10,42 @@ type ProductCardProps = {
 };
 
 function ProductCard({ product, priority = false }: ProductCardProps) {
-  const { addToCart } = useCart();
+  const { addToCart, isHydrated, synchronizationError } = useCart();
+
   const { showToast } = useToast();
 
+  const isCartLoading = !isHydrated && !synchronizationError;
+
+  const isCartUnavailable = synchronizationError !== null;
+
+  const isAddToCartDisabled =
+    product.stock <= 0 || !isHydrated || isCartUnavailable;
+
+  const buttonLabel =
+    product.stock <= 0
+      ? "Slut i lager"
+      : isCartUnavailable
+        ? "Varukorg ej tillgänglig"
+        : isCartLoading
+          ? "Laddar..."
+          : "Lägg i varukorg";
+
   function handleAddToCart() {
+    if (isAddToCartDisabled) {
+      return;
+    }
+
     const result = addToCart(product);
+
+    if (result === "not-ready") {
+      showToast({
+        title: "Varukorgen är inte redo",
+        description: "Vänta tills varukorgen har laddats och försök igen.",
+        variant: "info",
+      });
+
+      return;
+    }
 
     if (result === "out-of-stock") {
       showToast({
@@ -40,15 +71,17 @@ function ProductCard({ product, priority = false }: ProductCardProps) {
       return;
     }
 
-    showToast({
-      title: "Tillagd i varukorgen",
-      description: `${product.name} har lagts till.`,
-      variant: "success",
-      action: {
-        label: "Visa varukorg",
-        to: "/cart",
-      },
-    });
+    if (result === "added") {
+      showToast({
+        title: "Tillagd i varukorgen",
+        description: `${product.name} har lagts till.`,
+        variant: "success",
+        action: {
+          label: "Visa varukorg",
+          to: "/cart",
+        },
+      });
+    }
   }
 
   return (
@@ -87,7 +120,7 @@ function ProductCard({ product, priority = false }: ProductCardProps) {
           </p>
         </div>
 
-        <div className="mt-6 flex items-end justify-between gap-4 border-t border-slate-100 pt-5">
+        <div className="mt-6 flex flex-wrap items-end justify-between gap-4 border-t border-slate-100 pt-5">
           <div>
             <p
               className={
@@ -106,13 +139,27 @@ function ProductCard({ product, priority = false }: ProductCardProps) {
 
           <button
             type="button"
-            disabled={product.stock === 0}
+            disabled={isAddToCartDisabled}
+            aria-busy={isCartLoading}
             onClick={handleAddToCart}
-            className="shrink-0 rounded-xl bg-slate-950 px-4 py-2.5 text-sm font-semibold text-white shadow-sm transition-[background-color,transform,box-shadow] duration-150 hover:bg-slate-800 hover:shadow-md active:scale-[0.97] active:bg-black focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-950 focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:bg-slate-300 disabled:shadow-none disabled:active:scale-100"
+            className="inline-flex min-h-11 items-center justify-center gap-2 rounded-xl bg-slate-950 px-4 py-2.5 text-sm font-semibold text-white shadow-sm transition-[background-color,transform,box-shadow] duration-150 hover:bg-slate-800 hover:shadow-md active:scale-[0.97] active:bg-black focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-950 focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:bg-slate-300 disabled:shadow-none disabled:active:scale-100"
           >
-            Lägg i varukorg
+            {isCartLoading && product.stock > 0 && (
+              <span
+                aria-hidden="true"
+                className="size-4 shrink-0 animate-spin rounded-full border-2 border-current border-r-transparent motion-reduce:animate-none"
+              />
+            )}
+
+            {buttonLabel}
           </button>
         </div>
+
+        {isCartUnavailable && (
+          <p className="mt-3 text-xs leading-5 text-red-700">
+            Ladda om sidan för att återställa varukorgen.
+          </p>
+        )}
       </div>
     </article>
   );

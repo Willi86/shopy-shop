@@ -1,15 +1,38 @@
-import { useEffect, useState, type FormEvent } from "react";
-import { Link } from "react-router";
+import { useEffect, useRef, useState, type FormEvent } from "react";
+import { Link, useNavigate } from "react-router";
 
 import { useCart } from "../features/cart/useCart";
-import { createOrder, type ShippingMethod } from "../services/orderService";
+
+import {
+  createOrder,
+  OrderServiceError,
+  type CreateOrderInput,
+  type ShippingMethod,
+} from "../services/orderService";
+
+import {
+  CheckoutAttemptError,
+  getOrCreateCheckoutAttempt,
+  bindCheckoutAttemptToOrder,
+} from "../services/checkoutAttemptService";
 
 import {
   createStripeCheckout,
   saveCheckoutAuthorization,
 } from "../services/stripeCheckoutService";
 
-const API_URL = import.meta.env.VITE_API_URL || "http://localhost:3001";
+import {
+  createOrderAccess,
+  getOrderConfirmation,
+} from "../services/orderConfirmationService";
+
+// ============================================================
+// 1. CONFIGURATION AND TYPES
+// ============================================================
+
+const API_URL = (
+  import.meta.env.VITE_API_URL || "http://localhost:3001"
+).replace(/\/+$/, "");
 
 type ServicePoint = {
   id: string;
@@ -22,21 +45,44 @@ type ServicePoint = {
 type ShippingOptions = {
   provider: string;
   postalCode: string;
+
   methods: {
     id: ShippingMethod;
     name: string;
     price: number;
   }[];
+
   freeShippingThreshold: number;
   servicePoints: ServicePoint[];
   estimatedDelivery: string;
   isMock: boolean;
 };
 
+type SubmissionStage =
+  | "idle"
+  | "verifying-cart"
+  | "creating-order"
+  | "creating-payment"
+  | "recovering-order"
+  | "redirecting";
+
+const INPUT_CLASS =
+  "min-h-12 w-full rounded-xl border border-slate-300 bg-white px-4 py-3 text-slate-950 outline-none transition focus:border-slate-950 focus:ring-2 focus:ring-slate-950/10 disabled:opacity-60";
+
+const LABEL_CLASS = "mb-2 block text-sm font-medium text-slate-700";
+
+const SECTION_CLASS =
+  "rounded-3xl border border-slate-200 bg-white p-5 shadow-sm sm:p-6";
+
+// ============================================================
+// 2. HELPERS
+// ============================================================
+
 function formatPrice(amount: number): string {
-  return `${amount.toLocaleString("sv-SE", {
-    maximumFractionDigits: 2,
-  })} kr`;
+  return new Intl.NumberFormat("sv-SE", {
+    style: "currency",
+    currency: "SEK",
+  }).format(amount);
 }
 
 function normalizePostalCode(value: string): string {
@@ -47,8 +93,32 @@ function isValidPostalCode(value: string): boolean {
   return /^\d{5}$/.test(normalizePostalCode(value));
 }
 
+function getCheckoutErrorMessage(error: unknown): string {
+  if (
+    error instanceof OrderServiceError ||
+    error instanceof CheckoutAttemptError
+  ) {
+    return error.message;
+  }
+
+  return "Vi kunde inte fortsätta just nu. Försök igen om en liten stund.";
+}
+
+// ============================================================
+// 3. CHECKOUT PAGE
+// ============================================================
+
 function CheckoutPage() {
-  const { items, totalPrice } = useCart();
+  const navigate = useNavigate();
+
+  const {
+    items,
+    totalPrice,
+    isHydrated,
+    isSynchronizing,
+    synchronizationError,
+    prepareCheckout,
+  } = useCart();
 
   const [firstName, setFirstName] = useState("");
   const [lastName, setLastName] = useState("");
@@ -66,16 +136,32 @@ function CheckoutPage() {
     useState<ShippingOptions | null>(null);
 
   const [shippingLoading, setShippingLoading] = useState(false);
+
   const [shippingError, setShippingError] = useState<string | null>(null);
 
-  const [isSubmitting, setIsSubmitting] = useState(false);
+  const [shippingRetry, setShippingRetry] = useState(0);
+
+  const [submissionStage, setSubmissionStage] =
+    useState<SubmissionStage>("idle");
+
   const [submitError, setSubmitError] = useState<string | null>(null);
 
+  const submissionLockRef = useRef(false);
+
+  const isSubmitting = submissionStage !== "idle";
+
+  // ==========================================================
+  // 4. SHIPPING AND ORDER TOTALS
+  // ==========================================================
+
   const normalizedPostalCode = normalizePostalCode(postalCode);
+
   const postalCodeValid = isValidPostalCode(postalCode);
 
   const shippingReady =
-    postalCodeValid && shippingOptions?.postalCode === normalizedPostalCode;
+    postalCodeValid &&
+    shippingOptions !== null &&
+    shippingOptions.postalCode === normalizedPostalCode;
 
   const freeShippingThreshold = shippingOptions?.freeShippingThreshold ?? 500;
 
@@ -83,11 +169,13 @@ function CheckoutPage() {
     (method) => method.id === shippingMethod,
   );
 
+  const selectedPickupPoint = shippingOptions?.servicePoints.find(
+    (point) => point.id === pickupPointId,
+  );
+
   const hasFreeShipping = totalPrice >= freeShippingThreshold;
 
-  const shippingPrice = hasFreeShipping
-    ? 0
-    : (selectedMethod?.price ?? (shippingMethod === "pickup" ? 59 : 99));
+  const shippingPrice = hasFreeShipping ? 0 : (selectedMethod?.price ?? 0);
 
   const grandTotal = totalPrice + shippingPrice;
 
@@ -95,6 +183,51 @@ function CheckoutPage() {
     0,
     freeShippingThreshold - totalPrice,
   );
+
+  const isCheckoutDisabled =
+    !isHydrated ||
+    isSynchronizing ||
+    synchronizationError !== null ||
+    items.length === 0 ||
+    isSubmitting ||
+    shippingLoading ||
+    !shippingReady ||
+    !selectedMethod ||
+    (shippingMethod === "pickup" && !selectedPickupPoint);
+
+  const buttonLabel = (() => {
+    switch (submissionStage) {
+      case "verifying-cart":
+        return "Förbereder din beställning...";
+
+      case "creating-order":
+        return "Förbereder din beställning...";
+
+      case "creating-payment":
+        return "Förbereder betalning...";
+
+      case "recovering-order":
+        return "Hämtar din beställning...";
+
+      case "redirecting":
+        return "Ett ögonblick...";
+
+      default:
+        if (isSynchronizing) {
+          return "Uppdaterar varukorgen...";
+        }
+
+        if (!shippingReady) {
+          return "Fortsätt till betalning";
+        }
+
+        return `Betala ${formatPrice(grandTotal)}`;
+    }
+  })();
+
+  // ==========================================================
+  // 5. LOAD SHIPPING OPTIONS
+  // ==========================================================
 
   useEffect(() => {
     if (!postalCodeValid) {
@@ -112,34 +245,62 @@ function CheckoutPage() {
           `${API_URL}/api/shipping/options?postalCode=${encodeURIComponent(
             normalizedPostalCode,
           )}`,
-          { signal: controller.signal },
+          {
+            signal: AbortSignal.any([
+              controller.signal,
+              AbortSignal.timeout(15_000),
+            ]),
+
+            cache: "no-store",
+          },
         );
 
-        const result: ShippingOptions & {
-          error?: string;
-        } = await response.json();
-
         if (!response.ok) {
-          throw new Error(
-            result.error ?? "Kunde inte hämta leveransalternativ.",
-          );
+          throw new Error("Shipping options unavailable");
         }
 
-        if (!controller.signal.aborted) {
-          setShippingOptions(result);
-          setPickupPointId("");
+        const result: ShippingOptions = await response.json();
+
+        if (
+          result.postalCode !== normalizedPostalCode ||
+          !Array.isArray(result.methods) ||
+          !Array.isArray(result.servicePoints)
+        ) {
+          throw new Error("Invalid shipping response");
         }
-      } catch (error) {
+
+        if (controller.signal.aborted) {
+          return;
+        }
+
+        setShippingOptions(result);
+
+        // Preserve the selected pickup point when it
+        // remains available after refreshing shipping.
+
+        setPickupPointId((current) =>
+          result.servicePoints.some((point) => point.id === current)
+            ? current
+            : "",
+        );
+
+        setShippingMethod((current) => {
+          const remainsAvailable = result.methods.some(
+            (method) => method.id === current,
+          );
+
+          return remainsAvailable
+            ? current
+            : (result.methods[0]?.id ?? "pickup");
+        });
+      } catch {
         if (controller.signal.aborted) {
           return;
         }
 
         setShippingOptions(null);
-        setShippingError(
-          error instanceof Error
-            ? error.message
-            : "Kunde inte hämta leveransalternativ.",
-        );
+
+        setShippingError("Leveransalternativen är tillfälligt otillgängliga.");
       } finally {
         if (!controller.signal.aborted) {
           setShippingLoading(false);
@@ -153,220 +314,403 @@ function CheckoutPage() {
       window.clearTimeout(timeout);
       controller.abort();
     };
-  }, [normalizedPostalCode, postalCodeValid]);
+  }, [normalizedPostalCode, postalCodeValid, shippingRetry]);
+
+  // ==========================================================
+  // 6. IDEMPOTENT CHECKOUT SUBMISSION
+  // ==========================================================
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
 
-    if (items.length === 0 || isSubmitting) {
+    if (submissionLockRef.current) {
       return;
     }
 
     setSubmitError(null);
 
-    if (!shippingReady || shippingLoading) {
-      setSubmitError(
-        "Ange ett giltigt svenskt postnummer och vänta på leveransalternativen.",
-      );
+    if (isCheckoutDisabled) {
       return;
     }
 
-    if (shippingMethod === "pickup" && !pickupPointId) {
-      setSubmitError("Välj ett utlämningsställe.");
+    if (
+      !firstName.trim() ||
+      !lastName.trim() ||
+      !email.trim() ||
+      !address.trim() ||
+      !city.trim()
+    ) {
+      setSubmitError("Kontrollera att alla kunduppgifter är ifyllda.");
+
       return;
     }
 
-    setIsSubmitting(true);
+    submissionLockRef.current = true;
 
     try {
-      // 1. Create the order and receive its checkout authorization.
+      // ------------------------------------------------------
+      // A. Verify persisted cart
+      // ------------------------------------------------------
 
-      const currentOrder = await createOrder({
+      setSubmissionStage("verifying-cart");
+
+      const verifiedItems = await prepareCheckout();
+
+      if (verifiedItems.length === 0) {
+        throw new OrderServiceError("INVALID_CART", 400);
+      }
+
+      // ------------------------------------------------------
+      // B. Build normalized checkout request
+      // ------------------------------------------------------
+
+      const orderInput: CreateOrderInput = {
         customerName: `${firstName.trim()} ${lastName.trim()}`.trim(),
-        customerEmail: email.trim(),
-        customerAddress: address.trim(),
-        postalCode: normalizedPostalCode,
-        city: city.trim(),
-        shippingMethod,
-        pickupPointId: shippingMethod === "pickup" ? pickupPointId : undefined,
-        items,
-      });
 
-      // 2. Create an authorized Stripe Checkout session.
+        customerEmail: email.trim(),
+
+        customerAddress: address.trim(),
+
+        postalCode: normalizedPostalCode,
+
+        city: city.trim(),
+
+        shippingMethod,
+
+        pickupPointId: shippingMethod === "pickup" ? pickupPointId : undefined,
+
+        items: verifiedItems,
+      };
+
+      // ------------------------------------------------------
+      // C. Persist or recover checkout attempt
+      // ------------------------------------------------------
+
+      const checkoutAttempt = await getOrCreateCheckoutAttempt(orderInput);
+
+      // ------------------------------------------------------
+      // D. Atomically create or recover database order
+      // ------------------------------------------------------
+
+      setSubmissionStage("creating-order");
+
+      const currentOrder = await createOrder(
+        orderInput,
+        checkoutAttempt.attemptId,
+      );
+
+      // Associate the attempt with the actual order.
+
+      bindCheckoutAttemptToOrder(
+        checkoutAttempt.attemptId,
+        currentOrder.orderId,
+      );
+
+      // ------------------------------------------------------
+      // E. Recover previously completed payment
+      // ------------------------------------------------------
+
+      const hasConfirmedPayment =
+        currentOrder.paymentStatus === "paid" ||
+        currentOrder.paymentStatus === "refunded" ||
+        currentOrder.paymentStatus === "partially_refunded";
+
+      if (hasConfirmedPayment) {
+        setSubmissionStage("recovering-order");
+
+        // First check whether persistent access already exists.
+        // Avoid issuing another access token unnecessarily.
+
+        let confirmation;
+
+        try {
+          confirmation = await getOrderConfirmation(currentOrder.orderId);
+        } catch {
+          await createOrderAccess(
+            currentOrder.orderId,
+            currentOrder.checkoutToken,
+          );
+
+          confirmation = await getOrderConfirmation(currentOrder.orderId);
+        }
+
+        if (confirmation.orderId !== currentOrder.orderId) {
+          throw new Error("Order confirmation mismatch");
+        }
+
+        // The confirmation page will complete the
+        // matching checkout attempt.
+
+        await navigate(
+          `/checkout/success?order_id=${encodeURIComponent(
+            currentOrder.orderId,
+          )}`,
+          {
+            replace: true,
+          },
+        );
+
+        return;
+      }
+
+      // ------------------------------------------------------
+      // F. Verify order remains available for payment
+      // ------------------------------------------------------
+
+      if (
+        currentOrder.paymentStatus !== "pending" ||
+        currentOrder.orderStatus !== "active"
+      ) {
+        throw new OrderServiceError("CHECKOUT_ATTEMPT_EXPIRED", 409);
+      }
+
+      // ------------------------------------------------------
+      // G. Create or reuse Stripe payment session
+      // ------------------------------------------------------
+
+      setSubmissionStage("creating-payment");
 
       const checkout = await createStripeCheckout(currentOrder);
 
-      // 3. Preserve checkout authorization before leaving the website.
-      //
-      // The success page requires these credentials to securely
-      // verify payment after Stripe redirects the customer back.
-      //
-      // If session storage fails, this function throws and the
-      // customer is not redirected to Stripe.
+      // ------------------------------------------------------
+      // H. Preserve payment authorization
+      // ------------------------------------------------------
 
       saveCheckoutAuthorization({
         orderId: currentOrder.orderId,
+
         checkoutToken: currentOrder.checkoutToken,
+
         sessionId: checkout.sessionId,
       });
 
-      // 4. Redirect only after authorization has been saved.
-      //
-      // Stripe handles payment. The signed webhook confirms
-      // the final payment status in our backend.
-      //
-      // Do not clear the cart here.
+      // ------------------------------------------------------
+      // I. Redirect to Stripe Checkout
+      // ------------------------------------------------------
+
+      setSubmissionStage("redirecting");
+
+      // Do not remove the checkout attempt here.
+      // Do not clear the customer's cart here.
 
       window.location.assign(checkout.url);
     } catch (error) {
-      setSubmitError(
-        error instanceof Error
-          ? error.message
-          : "Kunde inte starta betalningen.",
-      );
-      setIsSubmitting(false);
+      setSubmitError(getCheckoutErrorMessage(error));
+
+      submissionLockRef.current = false;
+
+      setSubmissionStage("idle");
     }
   }
 
-  if (items.length === 0) {
+  // ==========================================================
+  // 7. CART ERROR STATE
+  // ==========================================================
+
+  if (!isHydrated && synchronizationError) {
     return (
       <main className="mx-auto max-w-7xl px-6 py-16">
-        <div className="mx-auto max-w-xl rounded-3xl border border-slate-200 bg-white p-10 text-center shadow-sm">
-          <h1 className="text-3xl font-bold text-slate-950">
+        <div
+          role="alert"
+          className={`${SECTION_CLASS} mx-auto max-w-xl text-center`}
+        >
+          <h1 className="text-2xl font-semibold text-slate-950">
+            Din varukorg
+          </h1>
+
+          <p className="mt-4 text-sm leading-7 text-slate-600">
+            Vi kunde inte hämta din varukorg just nu. Försök igen om en liten
+            stund.
+          </p>
+
+          <button
+            type="button"
+            onClick={() => window.location.reload()}
+            className="mt-6 rounded-xl bg-slate-950 px-6 py-3 font-medium text-white hover:bg-slate-800"
+          >
+            Försök igen
+          </button>
+        </div>
+      </main>
+    );
+  }
+
+  // ==========================================================
+  // 8. CART HYDRATION
+  // ==========================================================
+
+  if (!isHydrated) {
+    return (
+      <main aria-busy="true" className="mx-auto max-w-7xl px-6 py-16">
+        <div className="mx-auto max-w-xl py-12 text-center">
+          <div
+            aria-hidden="true"
+            className="mx-auto size-10 animate-spin rounded-full border-[3px] border-slate-200 border-t-slate-950 motion-reduce:animate-none"
+          />
+
+          <h1 role="status" className="mt-6 text-xl font-medium text-slate-950">
+            Förbereder din varukorg
+          </h1>
+        </div>
+      </main>
+    );
+  }
+
+  // ==========================================================
+  // 9. EMPTY CART
+  // ==========================================================
+
+  if (items.length === 0 && !isSubmitting) {
+    return (
+      <main className="mx-auto max-w-7xl px-6 py-16">
+        <div className={`${SECTION_CLASS} mx-auto max-w-xl text-center`}>
+          <h1 className="text-3xl font-semibold text-slate-950">
             Din varukorg är tom
           </h1>
 
-          <p className="mt-3 text-slate-600">
-            Lägg till produkter innan du går vidare till kassan.
+          <p className="mt-4 text-sm leading-7 text-slate-600">
+            Upptäck våra produkter och hitta något du tycker om.
           </p>
 
           <Link
             to="/products"
-            className="mt-7 inline-flex rounded-2xl bg-slate-950 px-5 py-3 font-semibold text-white hover:bg-slate-800"
+            className="mt-7 inline-flex rounded-xl bg-slate-950 px-6 py-3 font-medium text-white hover:bg-slate-800"
           >
-            Se produkter
+            Upptäck våra produkter
           </Link>
         </div>
       </main>
     );
   }
 
-  return (
-    <main className="mx-auto max-w-7xl px-6 py-12">
-      <div className="mb-8">
-        <p className="text-sm font-bold uppercase tracking-[0.2em] text-slate-500">
-          Checkout
-        </p>
+  // ==========================================================
+  // 10. CHECKOUT INTERFACE
+  // ==========================================================
 
-        <h1 className="mt-2 text-4xl font-bold text-slate-950">
+  return (
+    <main className="mx-auto max-w-7xl px-4 py-8 sm:px-6 sm:py-12">
+      <header className="mb-8">
+        <Link
+          to="/cart"
+          className="inline-flex items-center gap-2 text-sm text-slate-600 transition hover:text-slate-950"
+        >
+          <span aria-hidden="true">←</span>
+          Tillbaka till varukorgen
+        </Link>
+
+        <h1 className="mt-5 text-3xl font-semibold tracking-tight text-slate-950 sm:text-4xl">
           Slutför din beställning
         </h1>
 
-        <p className="mt-3 max-w-2xl text-slate-600">
-          Du skickas vidare till Stripe för säker kortbetalning. Butiken
-          använder Stripe i testläge, så inga riktiga pengar dras.
+        <p className="mt-3 text-sm text-slate-600">
+          Fyll i dina uppgifter och välj leverans.
         </p>
-      </div>
+
+        {import.meta.env.DEV && (
+          <p className="mt-2 text-xs text-slate-500">
+            Testmiljö – inga riktiga betalningar.
+          </p>
+        )}
+      </header>
 
       <form
         onSubmit={handleSubmit}
-        className="grid gap-8 lg:grid-cols-[1fr_380px]"
+        aria-busy={isSubmitting}
+        className="grid items-start gap-8 lg:grid-cols-[minmax(0,1fr)_380px]"
       >
-        <div className="space-y-8">
-          <section className="rounded-3xl border border-slate-200 bg-white p-6 shadow-sm">
-            <h2 className="text-xl font-bold text-slate-950">Kunduppgifter</h2>
+        <fieldset disabled={isSubmitting} className="min-w-0 space-y-6">
+          {/* CUSTOMER INFORMATION */}
+
+          <section className={SECTION_CLASS}>
+            <h2 className="text-xl font-semibold text-slate-950">
+              Kunduppgifter
+            </h2>
 
             <div className="mt-6 grid gap-5 sm:grid-cols-2">
               <div>
-                <label
-                  htmlFor="firstName"
-                  className="mb-2 block text-sm font-semibold text-slate-700"
-                >
+                <label htmlFor="firstName" className={LABEL_CLASS}>
                   Förnamn
                 </label>
 
                 <input
                   id="firstName"
+                  name="firstName"
                   type="text"
                   value={firstName}
                   onChange={(event) => setFirstName(event.target.value)}
                   required
+                  maxLength={99}
                   autoComplete="given-name"
-                  className="w-full rounded-xl border border-slate-300 px-4 py-3 outline-none focus:border-slate-950"
-                  placeholder="Förnamn"
+                  className={INPUT_CLASS}
                 />
               </div>
 
               <div>
-                <label
-                  htmlFor="lastName"
-                  className="mb-2 block text-sm font-semibold text-slate-700"
-                >
+                <label htmlFor="lastName" className={LABEL_CLASS}>
                   Efternamn
                 </label>
 
                 <input
                   id="lastName"
+                  name="lastName"
                   type="text"
                   value={lastName}
                   onChange={(event) => setLastName(event.target.value)}
                   required
+                  maxLength={100}
                   autoComplete="family-name"
-                  className="w-full rounded-xl border border-slate-300 px-4 py-3 outline-none focus:border-slate-950"
-                  placeholder="Efternamn"
+                  className={INPUT_CLASS}
                 />
               </div>
 
               <div className="sm:col-span-2">
-                <label
-                  htmlFor="email"
-                  className="mb-2 block text-sm font-semibold text-slate-700"
-                >
-                  E-post
+                <label htmlFor="email" className={LABEL_CLASS}>
+                  E-postadress
                 </label>
 
                 <input
                   id="email"
+                  name="email"
                   type="email"
                   value={email}
                   onChange={(event) => setEmail(event.target.value)}
                   required
+                  maxLength={254}
                   autoComplete="email"
-                  className="w-full rounded-xl border border-slate-300 px-4 py-3 outline-none focus:border-slate-950"
-                  placeholder="namn@example.com"
+                  className={INPUT_CLASS}
                 />
+
+                <p className="mt-2 text-xs text-slate-500">
+                  Din orderbekräftelse skickas hit.
+                </p>
               </div>
 
               <div className="sm:col-span-2">
-                <label
-                  htmlFor="address"
-                  className="mb-2 block text-sm font-semibold text-slate-700"
-                >
-                  Adress
+                <label htmlFor="address" className={LABEL_CLASS}>
+                  Gatuadress
                 </label>
 
                 <input
                   id="address"
+                  name="address"
                   type="text"
                   value={address}
                   onChange={(event) => setAddress(event.target.value)}
                   required
+                  maxLength={500}
                   autoComplete="street-address"
-                  className="w-full rounded-xl border border-slate-300 px-4 py-3 outline-none focus:border-slate-950"
-                  placeholder="Gatuadress"
+                  className={INPUT_CLASS}
                 />
               </div>
 
               <div>
-                <label
-                  htmlFor="postalCode"
-                  className="mb-2 block text-sm font-semibold text-slate-700"
-                >
+                <label htmlFor="postalCode" className={LABEL_CLASS}>
                   Postnummer
                 </label>
 
                 <input
                   id="postalCode"
+                  name="postalCode"
                   type="text"
                   value={postalCode}
                   onChange={(event) => setPostalCode(event.target.value)}
@@ -374,65 +718,88 @@ function CheckoutPage() {
                   autoComplete="postal-code"
                   inputMode="numeric"
                   maxLength={6}
-                  className="w-full rounded-xl border border-slate-300 px-4 py-3 outline-none focus:border-slate-950"
                   placeholder="123 45"
+                  className={INPUT_CLASS}
                 />
               </div>
 
               <div>
-                <label
-                  htmlFor="city"
-                  className="mb-2 block text-sm font-semibold text-slate-700"
-                >
+                <label htmlFor="city" className={LABEL_CLASS}>
                   Stad
                 </label>
 
                 <input
                   id="city"
+                  name="city"
                   type="text"
                   value={city}
                   onChange={(event) => setCity(event.target.value)}
                   required
+                  maxLength={150}
                   autoComplete="address-level2"
-                  className="w-full rounded-xl border border-slate-300 px-4 py-3 outline-none focus:border-slate-950"
-                  placeholder="Stad"
+                  className={INPUT_CLASS}
                 />
               </div>
             </div>
           </section>
 
-          <section className="rounded-3xl border border-slate-200 bg-white p-6 shadow-sm">
+          {/* SHIPPING */}
+
+          <section className={SECTION_CLASS}>
             <div className="flex items-start justify-between gap-4">
               <div>
-                <h2 className="text-xl font-bold text-slate-950">Leverans</h2>
+                <h2 className="text-xl font-semibold text-slate-950">
+                  Leverans
+                </h2>
 
                 <p className="mt-2 text-sm text-slate-600">
                   Välj hur du vill få din beställning.
                 </p>
               </div>
 
-              <span className="rounded-full bg-blue-50 px-3 py-1 text-xs font-semibold text-blue-700">
-                PostNord · Demo
-              </span>
+              {shippingOptions?.isMock && (
+                <span className="rounded-full bg-slate-100 px-3 py-1 text-xs text-slate-600">
+                  Demoleverans
+                </span>
+              )}
             </div>
 
             {!postalCodeValid ? (
               <p className="mt-6 rounded-xl bg-slate-50 p-4 text-sm text-slate-600">
-                Ange ett svenskt postnummer ovan för att visa
+                Ange ditt svenska postnummer för att se tillgängliga
                 leveransalternativ.
               </p>
+            ) : shippingError && !shippingLoading ? (
+              <div className="mt-6 rounded-xl bg-slate-50 p-4">
+                <p role="status" className="text-sm text-slate-600">
+                  {shippingError}
+                </p>
+
+                <button
+                  type="button"
+                  onClick={() => setShippingRetry((current) => current + 1)}
+                  className="mt-3 text-sm font-medium text-slate-950 underline underline-offset-4"
+                >
+                  Försök igen
+                </button>
+              </div>
             ) : shippingLoading || !shippingReady ? (
-              <p
+              <div
                 role="status"
-                className="mt-6 rounded-xl bg-slate-50 p-4 text-sm text-slate-600"
+                className="mt-6 flex items-center gap-3 rounded-xl bg-slate-50 p-4 text-sm text-slate-600"
               >
-                {shippingError ?? "Hämtar leveransalternativ..."}
-              </p>
+                <span
+                  aria-hidden="true"
+                  className="size-4 animate-spin rounded-full border-2 border-slate-300 border-t-slate-950 motion-reduce:animate-none"
+                />
+                Hämtar leveransalternativ...
+              </div>
             ) : (
               <>
                 <div className="mt-6 grid gap-3 sm:grid-cols-2">
                   {shippingOptions.methods.map((method) => {
                     const selected = shippingMethod === method.id;
+
                     const price = hasFreeShipping ? 0 : method.price;
 
                     return (
@@ -454,12 +821,12 @@ function CheckoutPage() {
                             className="mt-1 accent-slate-950"
                           />
 
-                          <div className="flex-1">
-                            <p className="font-semibold text-slate-950">
+                          <div>
+                            <p className="font-medium text-slate-950">
                               {method.name}
                             </p>
 
-                            <p className="mt-2 text-lg font-bold text-slate-950">
+                            <p className="mt-2 font-semibold text-slate-950">
                               {price === 0 ? "Gratis" : formatPrice(price)}
                             </p>
                           </div>
@@ -471,21 +838,19 @@ function CheckoutPage() {
 
                 {shippingMethod === "pickup" && (
                   <div className="mt-6">
-                    <label
-                      htmlFor="pickupPoint"
-                      className="mb-2 block text-sm font-semibold text-slate-700"
-                    >
-                      Välj utlämningsställe
+                    <label htmlFor="pickupPoint" className={LABEL_CLASS}>
+                      Utlämningsställe
                     </label>
 
                     <select
                       id="pickupPoint"
+                      name="pickupPoint"
                       value={pickupPointId}
                       onChange={(event) => setPickupPointId(event.target.value)}
                       required
-                      className="w-full rounded-xl border border-slate-300 bg-white px-4 py-3 outline-none focus:border-slate-950"
+                      className={INPUT_CLASS}
                     >
-                      <option value="">Välj ett ombud</option>
+                      <option value="">Välj ett utlämningsställe</option>
 
                       {shippingOptions.servicePoints.map((point) => (
                         <option key={point.id} value={point.id}>
@@ -494,15 +859,16 @@ function CheckoutPage() {
                       ))}
                     </select>
 
-                    <p className="mt-2 text-xs text-amber-700">
-                      Testombud. Platserna är simulerade och inte hämtade från
-                      PostNord.
-                    </p>
+                    {shippingOptions.isMock && (
+                      <p className="mt-2 text-xs text-slate-500">
+                        Simulerade utlämningsställen för testmiljön.
+                      </p>
+                    )}
                   </div>
                 )}
 
                 <div className="mt-5 rounded-xl bg-slate-50 p-4">
-                  <p className="text-sm font-semibold text-slate-800">
+                  <p className="text-sm font-medium text-slate-800">
                     Beräknad leverans
                   </p>
 
@@ -510,17 +876,18 @@ function CheckoutPage() {
                     {shippingOptions.estimatedDelivery}
                   </p>
 
-                  <p className="mt-1 text-xs text-slate-500">
-                    Illustrativt datum, inte en bekräftad leveranstid från
-                    PostNord.
-                  </p>
+                  {shippingOptions.isMock && (
+                    <p className="mt-1 text-xs text-slate-500">
+                      Illustrativ leveranstid.
+                    </p>
+                  )}
                 </div>
               </>
             )}
 
             <div className="mt-6 border-t border-slate-200 pt-5">
               {hasFreeShipping ? (
-                <p className="text-sm font-semibold text-emerald-700">
+                <p className="text-sm font-medium text-emerald-700">
                   Du har fri frakt!
                 </p>
               ) : (
@@ -531,7 +898,17 @@ function CheckoutPage() {
                     fri frakt.
                   </p>
 
-                  <div className="mt-3 h-2 overflow-hidden rounded-full bg-slate-100">
+                  <div
+                    role="progressbar"
+                    aria-label="Fri frakt"
+                    aria-valuemin={0}
+                    aria-valuemax={100}
+                    aria-valuenow={Math.min(
+                      100,
+                      Math.round((totalPrice / freeShippingThreshold) * 100),
+                    )}
+                    className="mt-3 h-2 overflow-hidden rounded-full bg-slate-100"
+                  >
                     <div
                       className="h-full rounded-full bg-slate-950 transition-all"
                       style={{
@@ -546,11 +923,13 @@ function CheckoutPage() {
               )}
             </div>
           </section>
-        </div>
+        </fieldset>
 
-        <aside className="h-fit rounded-3xl border border-slate-200 bg-white p-6 shadow-sm lg:sticky lg:top-28">
-          <h2 className="text-xl font-bold text-slate-950">
-            Ordersammanfattning
+        {/* ORDER SUMMARY */}
+
+        <aside className={`${SECTION_CLASS} h-fit lg:sticky lg:top-28`}>
+          <h2 className="text-xl font-semibold text-slate-950">
+            Din beställning
           </h2>
 
           <div className="mt-6 space-y-4">
@@ -559,51 +938,72 @@ function CheckoutPage() {
                 key={item.product.id}
                 className="flex items-center justify-between gap-4"
               >
-                <div>
-                  <p className="font-medium text-slate-900">
+                <div className="min-w-0">
+                  <p className="text-sm font-medium text-slate-950">
                     {item.product.name}
                   </p>
 
-                  <p className="text-sm text-slate-500">{item.quantity} st</p>
+                  <p className="mt-1 text-xs text-slate-500">
+                    {item.quantity} st
+                  </p>
                 </div>
 
-                <p className="shrink-0 font-semibold text-slate-950">
+                <p className="shrink-0 text-sm font-medium tabular-nums text-slate-950">
                   {formatPrice(item.product.price * item.quantity)}
                 </p>
               </div>
             ))}
           </div>
 
-          <div className="mt-6 space-y-3 border-t border-slate-200 pt-5">
+          <dl className="mt-6 space-y-3 border-t border-slate-200 pt-5">
             <div className="flex justify-between text-sm text-slate-600">
-              <span>Varor</span>
-              <span>{formatPrice(totalPrice)}</span>
+              <dt>Varor</dt>
+
+              <dd>{formatPrice(totalPrice)}</dd>
             </div>
 
-            <div className="flex justify-between text-sm text-slate-600">
-              <span>Frakt</span>
-              <span>
-                {hasFreeShipping ? "Gratis" : formatPrice(shippingPrice)}
-              </span>
+            <div className="flex justify-between gap-4 text-sm text-slate-600">
+              <dt>Frakt</dt>
+
+              <dd className="text-right">
+                {hasFreeShipping
+                  ? "Gratis"
+                  : shippingReady
+                    ? formatPrice(shippingPrice)
+                    : "Beräknas vid leveransval"}
+              </dd>
             </div>
-          </div>
 
-          <div className="mt-5 flex items-center justify-between border-t border-slate-200 pt-5">
-            <span className="font-semibold text-slate-700">Totalt</span>
+            <div className="flex items-center justify-between border-t border-slate-200 pt-5">
+              <dt className="font-medium text-slate-950">Totalt</dt>
 
-            <span className="text-2xl font-bold text-slate-950">
-              {formatPrice(grandTotal)}
-            </span>
-          </div>
+              <dd className="text-2xl font-semibold tabular-nums text-slate-950">
+                {formatPrice(grandTotal)}
+              </dd>
+            </div>
+          </dl>
 
-          <p className="mt-2 text-xs text-slate-500">
-            Slutbeloppet beräknas och verifieras av servern.
-          </p>
+          {synchronizationError && (
+            <div role="alert" className="mt-5 rounded-xl bg-slate-50 p-4">
+              <p className="text-sm leading-6 text-slate-600">
+                Vi kunde inte uppdatera din varukorg just nu.
+              </p>
+
+              <button
+                type="button"
+                disabled={isSubmitting}
+                onClick={() => window.location.reload()}
+                className="mt-3 text-sm font-medium text-slate-950 underline underline-offset-4"
+              >
+                Försök igen
+              </button>
+            </div>
+          )}
 
           {submitError && (
             <div
               role="alert"
-              className="mt-5 rounded-xl border border-red-200 bg-red-50 p-4 text-sm text-red-700"
+              className="mt-5 rounded-xl border border-slate-200 bg-slate-50 p-4 text-sm leading-6 text-slate-700"
             >
               {submitError}
             </div>
@@ -611,22 +1011,36 @@ function CheckoutPage() {
 
           <button
             type="submit"
-            disabled={
-              isSubmitting ||
-              shippingLoading ||
-              !shippingReady ||
-              (shippingMethod === "pickup" && !pickupPointId)
-            }
-            className="mt-6 w-full rounded-2xl bg-slate-950 px-5 py-3 font-semibold text-white transition hover:bg-slate-800 disabled:cursor-not-allowed disabled:bg-slate-400"
+            disabled={isCheckoutDisabled}
+            className="mt-6 inline-flex min-h-13 w-full items-center justify-center gap-3 rounded-xl bg-slate-950 px-5 py-3.5 text-sm font-semibold text-white transition hover:bg-slate-800 focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-slate-950 disabled:cursor-not-allowed disabled:opacity-50"
           >
-            {isSubmitting
-              ? "Öppnar Stripe Checkout..."
-              : `Betala ${formatPrice(grandTotal)}`}
+            {(isSubmitting || isSynchronizing) && (
+              <span
+                aria-hidden="true"
+                className="size-5 shrink-0 animate-spin rounded-full border-2 border-current border-r-transparent motion-reduce:animate-none"
+              />
+            )}
+
+            {buttonLabel}
           </button>
 
-          <p className="mt-4 text-center text-xs text-slate-500">
-            Säker betalning via Stripe Checkout. Endast testläge.
-          </p>
+          <div className="mt-4 flex items-center justify-center gap-2 text-xs text-slate-500">
+            <svg
+              aria-hidden="true"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.5"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              className="size-4"
+            >
+              <rect x="5" y="10" width="14" height="11" rx="2" />
+
+              <path d="M8 10V7a4 4 0 0 1 8 0v3" />
+            </svg>
+            Säker betalning via Stripe
+          </div>
         </aside>
       </form>
     </main>

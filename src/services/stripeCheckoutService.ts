@@ -1,28 +1,39 @@
 import type { CreateOrderResult } from "./orderService";
 
+// ============================================================
+// 1. CONFIGURATION
+// ============================================================
+
 const API_URL = (
   import.meta.env.VITE_API_URL || "http://localhost:3001"
 ).replace(/\/+$/, "");
 
 const STORAGE_PREFIX = "sururhome:checkout:v1:";
+
 const AUTHORIZATION_LIFETIME_MS = 24 * 60 * 60 * 1000;
 
 const TOKEN_PATTERN = /^[a-f0-9]{64}$/;
+
 const SESSION_PATTERN = /^cs_test_[a-zA-Z0-9]+$/;
 
 const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 // ============================================================
-// 1. TYPES
+// 2. TYPES
 // ============================================================
+
+export type CheckoutCredentials = Pick<
+  CreateOrderResult,
+  "orderId" | "checkoutToken"
+>;
 
 export type StripeCheckoutResponse = {
   sessionId: string;
   url: string;
 };
 
-export type CheckoutAuthorization = CreateOrderResult & {
+export type CheckoutAuthorization = CheckoutCredentials & {
   sessionId: string;
   storedAt: number;
 };
@@ -57,7 +68,7 @@ export class StripeCheckoutError extends Error {
 }
 
 // ============================================================
-// 2. VALIDATION HELPERS
+// 3. VALIDATION HELPERS
 // ============================================================
 
 function isRecord(
@@ -70,21 +81,27 @@ function isRecord(
   );
 }
 
-function isValidOrderId(value: unknown): value is string {
+function isValidOrderId(
+  value: unknown,
+): value is string {
   return (
     typeof value === "string" &&
     UUID_PATTERN.test(value)
   );
 }
 
-function isValidCheckoutToken(value: unknown): value is string {
+function isValidCheckoutToken(
+  value: unknown,
+): value is string {
   return (
     typeof value === "string" &&
     TOKEN_PATTERN.test(value)
   );
 }
 
-function isValidSessionId(value: unknown): value is string {
+function isValidSessionId(
+  value: unknown,
+): value is string {
   return (
     typeof value === "string" &&
     value.length <= 255 &&
@@ -141,7 +158,7 @@ function isCheckoutAuthorization(
 }
 
 // ============================================================
-// 3. SHARED API REQUEST
+// 4. SHARED API REQUEST
 // ============================================================
 
 async function postJson(
@@ -167,7 +184,8 @@ async function postJson(
     signal,
   });
 
-  const contentType = response.headers.get("content-type") ?? "";
+  const contentType =
+    response.headers.get("content-type") ?? "";
 
   if (!contentType.includes("application/json")) {
     throw new StripeCheckoutError(
@@ -198,7 +216,7 @@ async function postJson(
 }
 
 // ============================================================
-// 4. TEMPORARY CHECKOUT AUTHORIZATION STORAGE
+// 5. TEMPORARY CHECKOUT AUTHORIZATION STORAGE
 // ============================================================
 
 function getStorageKey(sessionId: string): string {
@@ -219,7 +237,11 @@ function isAuthorizationExpired(
 function removeExpiredAuthorizations(): void {
   const storage = window.sessionStorage;
 
-  for (let index = storage.length - 1; index >= 0; index--) {
+  for (
+    let index = storage.length - 1;
+    index >= 0;
+    index--
+  ) {
     const key = storage.key(index);
 
     if (!key || !key.startsWith(STORAGE_PREFIX)) {
@@ -249,11 +271,15 @@ function removeExpiredAuthorizations(): void {
   }
 }
 
+// ============================================================
+// 6. SAVE CHECKOUT AUTHORIZATION
+// ============================================================
+
 export function saveCheckoutAuthorization({
   orderId,
   checkoutToken,
   sessionId,
-}: CreateOrderResult & {
+}: CheckoutCredentials & {
   sessionId: string;
 }): void {
   const authorization: CheckoutAuthorization = {
@@ -283,6 +309,10 @@ export function saveCheckoutAuthorization({
     );
   }
 }
+
+// ============================================================
+// 7. READ CHECKOUT AUTHORIZATION
+// ============================================================
 
 export function getCheckoutAuthorization(
   sessionId: string,
@@ -320,6 +350,10 @@ export function getCheckoutAuthorization(
   }
 }
 
+// ============================================================
+// 8. CLEAR CHECKOUT AUTHORIZATION
+// ============================================================
+
 export function clearCheckoutAuthorization(
   sessionId: string,
 ): void {
@@ -338,13 +372,13 @@ export function clearCheckoutAuthorization(
 }
 
 // ============================================================
-// 5. CREATE STRIPE CHECKOUT SESSION
+// 9. CREATE STRIPE CHECKOUT SESSION
 // ============================================================
 
 export async function createStripeCheckout({
   orderId,
   checkoutToken,
-}: CreateOrderResult): Promise<StripeCheckoutResponse> {
+}: CheckoutCredentials): Promise<StripeCheckoutResponse> {
   if (
     !isValidOrderId(orderId) ||
     !isValidCheckoutToken(checkoutToken)
@@ -403,7 +437,7 @@ export async function createStripeCheckout({
 }
 
 // ============================================================
-// 6. SECURE STRIPE PAYMENT STATUS
+// 10. SECURE STRIPE PAYMENT STATUS
 // ============================================================
 
 export async function getStripeCheckoutStatus(
@@ -417,7 +451,8 @@ export async function getStripeCheckoutStatus(
     );
   }
 
-  const authorization = getCheckoutAuthorization(sessionId);
+  const authorization =
+    getCheckoutAuthorization(sessionId);
 
   if (!authorization) {
     throw new StripeCheckoutError(

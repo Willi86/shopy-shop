@@ -1,8 +1,13 @@
 import express, { Router } from "express";
 import { z } from "zod";
 
+// ============================================================
+// 1. CONFIGURATION
+// ============================================================
+
 const CURRENCY = "sek";
-const STRIPE_REQUEST_TIMEOUT_MS = 15000;
+
+const STRIPE_REQUEST_TIMEOUT_MS = 15_000;
 
 const paymentEvents = new Set([
   "checkout.session.completed",
@@ -13,6 +18,29 @@ const lifecycleEvents = new Set([
   "checkout.session.expired",
   "checkout.session.async_payment_failed",
 ]);
+
+const successfulPaymentStatuses = new Set([
+  "paid",
+  "already_paid",
+  "duplicate_event",
+]);
+
+const successfulCartCompletionStatuses = new Set([
+  "completed",
+  "already_completed",
+  "no_snapshot",
+]);
+
+const successfulLifecycleStatuses = new Set([
+  "expired",
+  "failed",
+  "ignored",
+  "duplicate_event",
+]);
+
+// ============================================================
+// 2. VALIDATION SCHEMAS
+// ============================================================
 
 const eventIdSchema = z
   .string()
@@ -25,6 +53,10 @@ const sessionIdSchema = z
   .regex(/^cs_test_[a-zA-Z0-9]+$/);
 
 const orderIdSchema = z.uuid();
+
+// ============================================================
+// 3. STRIPE ORDER VALIDATION
+// ============================================================
 
 function getOrderId(session) {
   const metadataOrderId = orderIdSchema.safeParse(session.metadata?.orderId);
@@ -66,33 +98,82 @@ function validateSession(session, expectedSessionId) {
   return getOrderId(session);
 }
 
+// ============================================================
+// 4. ATOMIC PAYMENT PROCESSING
+// ============================================================
+
 async function processPaidSession({ paymentDb, event, session, orderId }) {
   return paymentDb("/rest/v1/rpc/process_stripe_payment_event", {
     method: "POST",
+
     body: JSON.stringify({
       p_event_id: event.id,
+
       p_event_type: event.type,
+
       p_order_id: orderId,
+
       p_session_id: session.id,
+
       p_livemode: event.livemode,
+
       p_amount_total: session.amount_total,
+
       p_currency: session.currency,
     }),
   });
 }
 
+// ============================================================
+// 5. SAFE CART COMPLETION
+// ============================================================
+
+async function completeCheckoutCart({ paymentDb, orderId }) {
+  const result = await paymentDb("/rest/v1/rpc/complete_checkout_cart", {
+    method: "POST",
+
+    body: JSON.stringify({
+      p_order_id: orderId,
+    }),
+  });
+
+  if (!successfulCartCompletionStatuses.has(result?.status)) {
+    console.error("Checkout cart completion rejected", {
+      orderId,
+      status: result?.status ?? "unknown",
+    });
+
+    throw new Error("Unexpected checkout cart completion result");
+  }
+
+  return result;
+}
+
+// ============================================================
+// 6. SESSION LIFECYCLE PROCESSING
+// ============================================================
+
 async function processLifecycleEvent({ paymentDb, event, session, orderId }) {
   return paymentDb("/rest/v1/rpc/process_stripe_session_event", {
     method: "POST",
+
     body: JSON.stringify({
       p_event_id: event.id,
+
       p_event_type: event.type,
+
       p_order_id: orderId,
+
       p_session_id: session.id,
+
       p_livemode: event.livemode,
     }),
   });
 }
+
+// ============================================================
+// 7. STRIPE WEBHOOK ROUTER
+// ============================================================
 
 export function createStripeWebhookRouter({
   stripe,
@@ -107,10 +188,12 @@ export function createStripeWebhookRouter({
 
   router.post(
     "/stripe/webhook",
+
     express.raw({
       type: "application/json",
       limit: "64kb",
     }),
+
     async (req, res) => {
       res.set("Cache-Control", "no-store");
 
@@ -125,7 +208,7 @@ export function createStripeWebhookRouter({
       let event;
 
       // ======================================================
-      // 1. VERIFY STRIPE SIGNATURE
+      // 8. VERIFY STRIPE SIGNATURE
       // ======================================================
 
       try {
@@ -143,7 +226,7 @@ export function createStripeWebhookRouter({
       }
 
       // ======================================================
-      // 2. VALIDATE EVENT ENVIRONMENT AND IDENTITY
+      // 9. VALIDATE EVENT ENVIRONMENT AND IDENTITY
       // ======================================================
 
       if (
@@ -156,6 +239,7 @@ export function createStripeWebhookRouter({
       }
 
       const isPaymentEvent = paymentEvents.has(event.type);
+
       const isLifecycleEvent = lifecycleEvents.has(event.type);
 
       if (!isPaymentEvent && !isLifecycleEvent) {
@@ -180,7 +264,7 @@ export function createStripeWebhookRouter({
 
       try {
         // ====================================================
-        // 3. RETRIEVE CURRENT SESSION DIRECTLY FROM STRIPE
+        // 10. RETRIEVE CURRENT SESSION FROM STRIPE
         // ====================================================
 
         const session = await stripe.checkout.sessions.retrieve(
@@ -201,7 +285,7 @@ export function createStripeWebhookRouter({
         }
 
         // ====================================================
-        // 4. PROCESS SUCCESSFUL PAYMENTS
+        // 11. PROCESS SUCCESSFUL PAYMENTS
         // ====================================================
 
         if (isPaymentEvent) {
@@ -223,6 +307,12 @@ export function createStripeWebhookRouter({
             throw new Error("Stripe payment has not reached a confirmed state");
           }
 
+          // --------------------------------------------------
+          // A. Confirm payment, deduct stock and queue email.
+          //
+          // This database operation is atomic and idempotent.
+          // --------------------------------------------------
+
           const result = await processPaidSession({
             paymentDb,
             event,
@@ -242,28 +332,53 @@ export function createStripeWebhookRouter({
             });
           }
 
-          if (
-            !["paid", "already_paid", "duplicate_event"].includes(
-              result?.status,
-            )
-          ) {
+          if (!successfulPaymentStatuses.has(result?.status)) {
             throw new Error("Unexpected payment processing result");
           }
+
+          // --------------------------------------------------
+          // B. Complete the original checkout cart snapshot.
+          //
+          // This runs for:
+          // - paid
+          // - already_paid
+          // - duplicate_event
+          //
+          // Never delete the entire customer cart.
+          //
+          // The database removes only items whose identity,
+          // quantity and revision match the checkout snapshot.
+          //
+          // If this operation fails, return HTTP 500 so Stripe
+          // can retry without processing the payment twice.
+          // --------------------------------------------------
+
+          const cartCompletion = await completeCheckoutCart({
+            paymentDb,
+            orderId,
+          });
 
           console.log("Stripe payment event processed", {
             eventId: event.id,
             orderId,
             status: result.status,
+            cartStatus: cartCompletion.status,
+            removedItems: cartCompletion.removedItems ?? null,
           });
+
+          // --------------------------------------------------
+          // C. Acknowledge successful webhook processing.
+          // --------------------------------------------------
 
           return res.json({
             received: true,
             result,
+            cartCompletion,
           });
         }
 
         // ====================================================
-        // 5. PROTECT PAID SESSIONS FROM DELAYED EVENTS
+        // 12. PROTECT PAID SESSIONS FROM DELAYED EVENTS
         // ====================================================
 
         if (session.payment_status === "paid") {
@@ -274,7 +389,7 @@ export function createStripeWebhookRouter({
         }
 
         // ====================================================
-        // 6. VALIDATE SESSION LIFECYCLE STATE
+        // 13. VALIDATE SESSION LIFECYCLE STATE
         // ====================================================
 
         if (
@@ -292,7 +407,7 @@ export function createStripeWebhookRouter({
         }
 
         // ====================================================
-        // 7. PROCESS EXPIRED OR FAILED SESSION
+        // 14. PROCESS EXPIRED OR FAILED SESSION
         // ====================================================
 
         const result = await processLifecycleEvent({
@@ -302,11 +417,7 @@ export function createStripeWebhookRouter({
           orderId,
         });
 
-        if (
-          !["expired", "failed", "ignored", "duplicate_event"].includes(
-            result?.status,
-          )
-        ) {
+        if (!successfulLifecycleStatuses.has(result?.status)) {
           throw new Error("Unexpected session lifecycle result");
         }
 
@@ -321,7 +432,9 @@ export function createStripeWebhookRouter({
           result,
         });
       } catch (error) {
-        // Never log raw webhook bodies, signatures or secrets.
+        // Never log raw webhook bodies, signatures,
+        // access tokens or secrets.
+
         console.error("Stripe webhook processing failed", {
           eventId: event.id,
           eventType: event.type,
