@@ -409,10 +409,16 @@ router.get("/github/callback", async (req, res) => {
 // GET /api/auth/github/me
 // Return the current authenticated GitHub admin.
 
-router.get("/github/me", requireGithubAdmin, (req, res) => {
-  const admin = res.locals.githubAdmin;
+router.get("/github/me", async (req, res) => {
+  res.setHeader("Cache-Control", "no-store");
 
-  return res.json({
+  const admin = await getAdminFromSession(req);
+
+  if (!admin) {
+    return res.status(204).end();
+  }
+
+  return res.status(200).json({
     id: admin.id,
     githubId: admin.github_id,
     login: admin.github_login,

@@ -28,7 +28,7 @@ async function getGithubAdmin(): Promise<GithubAdmin | null> {
       },
     });
 
-    if (!response.ok) {
+    if (response.status === 204 || !response.ok) {
       return null;
     }
 

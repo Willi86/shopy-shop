@@ -634,40 +634,6 @@ function OrderVerification({ source }: { source: ConfirmationSource }) {
         knownOrderId = authorization.orderId;
 
         // ====================================================
-        // RECOVER EXISTING PERSISTENT ACCESS
-        // ====================================================
-
-        try {
-          const existingOrder = await getOrderConfirmation(
-            authorization.orderId,
-            signal,
-          );
-
-          if (signal.aborted) {
-            return;
-          }
-
-          if (existingOrder.orderId !== authorization.orderId) {
-            throw new Error("Order confirmation mismatch");
-          }
-
-          await openConfirmation(sessionId, existingOrder);
-
-          return;
-        } catch (error) {
-          if (signal.aborted) {
-            return;
-          }
-
-          const missingAccess =
-            error instanceof OrderConfirmationError && error.statusCode === 403;
-
-          if (!missingAccess && !isTemporaryError(error)) {
-            throw error;
-          }
-        }
-
-        // ====================================================
         // AUTOMATIC PAYMENT VERIFICATION
         // ====================================================
 

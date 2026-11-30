@@ -13,6 +13,7 @@ import { XMLParser, XMLValidator } from "fast-xml-parser";
 import { z } from "zod";
 import Stripe from "stripe";
 import { createStripeCheckoutRouter } from "./payments/stripeCheckoutRoutes.js";
+import { createCheckoutRecoveryRouter } from "./payments/checkoutRecoveryRoutes.js";
 import { algoliasearch } from "algoliasearch";
 import { createSupplierRouter } from "./integrations/supplierRoutes.js";
 import { createStripeCheckoutStatusRouter } from "./payments/stripeCheckoutStatusRoutes.js";
@@ -898,6 +899,15 @@ app.use(
 app.use(
   "/api",
   createOrderConfirmationRouter({
+    paymentDb,
+    optionalCustomer,
+  }),
+);
+
+app.use(
+  "/api",
+  createCheckoutRecoveryRouter({
+    stripe,
     paymentDb,
     optionalCustomer,
   }),

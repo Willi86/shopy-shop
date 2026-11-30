@@ -20,13 +20,24 @@ export type CheckoutAttempt = {
   requestHash: string;
   createdAt: number;
   orderId?: string;
+
+  previousAttemptId?: string;
+  previousOrderId?: string;
+};
+
+export type CheckoutAttemptReplacement = {
+  originalAttemptId: string;
+  originalOrderId: string;
+  replacementAttemptId: string;
 };
 
 type CheckoutAttemptErrorCode =
   | "STORAGE_UNAVAILABLE"
   | "INVALID_STORED_ATTEMPT"
   | "ATTEMPT_CONFLICT"
-  | "ORDER_CONFLICT";
+  | "ORDER_CONFLICT"
+  | "INVALID_REPLACEMENT"
+  | "REPLACEMENT_CONFLICT";
 
 export class CheckoutAttemptError extends Error {
   readonly code: CheckoutAttemptErrorCode;
@@ -34,7 +45,8 @@ export class CheckoutAttemptError extends Error {
   constructor(code: CheckoutAttemptErrorCode) {
     super(
       code === "ATTEMPT_CONFLICT" ||
-        code === "ORDER_CONFLICT"
+        code === "ORDER_CONFLICT" ||
+        code === "REPLACEMENT_CONFLICT"
         ? "Kontakta oss så hjälper vi dig att fortsätta med din beställning."
         : "Kassan är tillfälligt otillgänglig. Försök igen om en liten stund.",
     );
@@ -48,6 +60,13 @@ export class CheckoutAttemptError extends Error {
 // 3. VALIDATION
 // ============================================================
 
+function isUuid(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    UUID_PATTERN.test(value)
+  );
+}
+
 function isCheckoutAttempt(
   value: unknown,
 ): value is CheckoutAttempt {
@@ -59,25 +78,56 @@ function isCheckoutAttempt(
     return false;
   }
 
-  return (
-    "attemptId" in value &&
-    typeof value.attemptId === "string" &&
-    UUID_PATTERN.test(value.attemptId) &&
-    "requestHash" in value &&
-    typeof value.requestHash === "string" &&
-    HASH_PATTERN.test(value.requestHash) &&
-    "createdAt" in value &&
-    typeof value.createdAt === "number" &&
-    Number.isSafeInteger(value.createdAt) &&
-    value.createdAt > 0 &&
-    (
-      !("orderId" in value) ||
-      (
-        typeof value.orderId === "string" &&
-        UUID_PATTERN.test(value.orderId)
-      )
-    )
-  );
+  if (
+    !("attemptId" in value) ||
+    !isUuid(value.attemptId) ||
+    !("requestHash" in value) ||
+    typeof value.requestHash !== "string" ||
+    !HASH_PATTERN.test(value.requestHash) ||
+    !("createdAt" in value) ||
+    typeof value.createdAt !== "number" ||
+    !Number.isSafeInteger(value.createdAt) ||
+    value.createdAt <= 0
+  ) {
+    return false;
+  }
+
+  if (
+    "orderId" in value &&
+    !isUuid(value.orderId)
+  ) {
+    return false;
+  }
+
+  const hasPreviousAttempt = "previousAttemptId" in value;
+
+  const hasPreviousOrder = "previousOrderId" in value;
+
+  if (hasPreviousAttempt !== hasPreviousOrder) {
+    return false;
+  }
+
+  if (hasPreviousAttempt && hasPreviousOrder) {
+    if (
+      !isUuid(value.previousAttemptId) ||
+      !isUuid(value.previousOrderId) ||
+      value.previousAttemptId.toLowerCase() ===
+        value.attemptId.toLowerCase()
+    ) {
+      return false;
+    }
+
+    if (
+      "orderId" in value &&
+      isUuid(value.orderId) &&
+      value.orderId.toLowerCase() ===
+        value.previousOrderId.toLowerCase()
+    ) {
+      return false;
+    }
+  }
+
+  return true;
 }
 
 // ============================================================
@@ -180,6 +230,12 @@ export function getCheckoutAttempt(): CheckoutAttempt | null {
 function saveCheckoutAttempt(
   attempt: CheckoutAttempt,
 ): void {
+  if (!isCheckoutAttempt(attempt)) {
+    throw new CheckoutAttemptError(
+      "INVALID_STORED_ATTEMPT",
+    );
+  }
+
   try {
     sessionStorage.setItem(
       STORAGE_KEY,
@@ -237,30 +293,43 @@ export function bindCheckoutAttemptToOrder(
   orderId: string,
 ): void {
   if (
-    !UUID_PATTERN.test(attemptId) ||
-    !UUID_PATTERN.test(orderId)
+    !isUuid(attemptId) ||
+    !isUuid(orderId)
   ) {
     throw new CheckoutAttemptError(
       "ORDER_CONFLICT",
     );
   }
 
+  const normalizedAttemptId = attemptId.toLowerCase();
+
+  const normalizedOrderId = orderId.toLowerCase();
+
   const existingAttempt = getCheckoutAttempt();
 
   if (
     !existingAttempt ||
-    existingAttempt.attemptId !== attemptId
+    existingAttempt.attemptId.toLowerCase() !==
+      normalizedAttemptId
   ) {
     throw new CheckoutAttemptError(
       "ATTEMPT_CONFLICT",
     );
   }
 
-  const normalizedOrderId = orderId.toLowerCase();
-
   if (
     existingAttempt.orderId &&
-    existingAttempt.orderId !== normalizedOrderId
+    existingAttempt.orderId.toLowerCase() !==
+      normalizedOrderId
+  ) {
+    throw new CheckoutAttemptError(
+      "ORDER_CONFLICT",
+    );
+  }
+
+  if (
+    existingAttempt.previousOrderId?.toLowerCase() ===
+      normalizedOrderId
   ) {
     throw new CheckoutAttemptError(
       "ORDER_CONFLICT",
@@ -275,13 +344,132 @@ export function bindCheckoutAttemptToOrder(
 }
 
 // ============================================================
-// 9. COMPLETE MATCHING CHECKOUT ATTEMPT
+// 9. APPLY SERVER-REGISTERED REPLACEMENT
+// ============================================================
+
+export function replaceCheckoutAttempt(
+  replacement: CheckoutAttemptReplacement,
+): CheckoutAttempt {
+  // ----------------------------------------------------------
+  // A. Validate server-provided identifiers
+  // ----------------------------------------------------------
+
+  if (
+    !replacement ||
+    !isUuid(replacement.originalAttemptId) ||
+    !isUuid(replacement.originalOrderId) ||
+    !isUuid(replacement.replacementAttemptId)
+  ) {
+    throw new CheckoutAttemptError(
+      "INVALID_REPLACEMENT",
+    );
+  }
+
+  const originalAttemptId = replacement.originalAttemptId.toLowerCase();
+
+  const originalOrderId = replacement.originalOrderId.toLowerCase();
+
+  const replacementAttemptId = replacement.replacementAttemptId.toLowerCase();
+
+  if (originalAttemptId === replacementAttemptId) {
+    throw new CheckoutAttemptError(
+      "INVALID_REPLACEMENT",
+    );
+  }
+
+  // ----------------------------------------------------------
+  // B. Retrieve current checkout attempt
+  // ----------------------------------------------------------
+
+  const existingAttempt = getCheckoutAttempt();
+
+  if (!existingAttempt) {
+    throw new CheckoutAttemptError(
+      "REPLACEMENT_CONFLICT",
+    );
+  }
+
+  // ----------------------------------------------------------
+  // C. Handle repeated recovery responses safely
+  // ----------------------------------------------------------
+
+  if (
+    existingAttempt.attemptId.toLowerCase() ===
+      replacementAttemptId
+  ) {
+    if (
+      existingAttempt.previousAttemptId?.toLowerCase() !==
+        originalAttemptId ||
+      existingAttempt.previousOrderId?.toLowerCase() !==
+        originalOrderId
+    ) {
+      throw new CheckoutAttemptError(
+        "REPLACEMENT_CONFLICT",
+      );
+    }
+
+    return existingAttempt;
+  }
+
+  // ----------------------------------------------------------
+  // D. Verify original attempt identity
+  // ----------------------------------------------------------
+
+  if (
+    existingAttempt.attemptId.toLowerCase() !==
+      originalAttemptId
+  ) {
+    throw new CheckoutAttemptError(
+      "REPLACEMENT_CONFLICT",
+    );
+  }
+
+  // ----------------------------------------------------------
+  // E. Verify original order identity
+  // ----------------------------------------------------------
+
+  if (
+    existingAttempt.orderId?.toLowerCase() !==
+      originalOrderId
+  ) {
+    throw new CheckoutAttemptError(
+      "REPLACEMENT_CONFLICT",
+    );
+  }
+
+  // ----------------------------------------------------------
+  // F. Construct replacement attempt
+  // ----------------------------------------------------------
+
+  const nextAttempt: CheckoutAttempt = {
+    attemptId: replacementAttemptId,
+
+    requestHash: existingAttempt.requestHash,
+
+    createdAt: Date.now(),
+
+    previousAttemptId: originalAttemptId,
+
+    previousOrderId: originalOrderId,
+  };
+
+  // ----------------------------------------------------------
+  // G. Persist replacement before creating another order
+  // ----------------------------------------------------------
+
+  saveCheckoutAttempt(nextAttempt);
+
+  return nextAttempt;
+}
+
+// ============================================================
+// 10. COMPLETE MATCHING CHECKOUT ATTEMPT
 // ============================================================
 
 export function completeCheckoutAttempt(
   orderId: string,
 ): boolean {
-  if (!UUID_PATTERN.test(orderId)) {
+  if (!isUuid(orderId)) {
     return false;
   }
 
@@ -289,7 +477,8 @@ export function completeCheckoutAttempt(
 
   if (
     !existingAttempt ||
-    existingAttempt.orderId !== orderId.toLowerCase()
+    existingAttempt.orderId?.toLowerCase() !==
+      orderId.toLowerCase()
   ) {
     return false;
   }

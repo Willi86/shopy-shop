@@ -4,6 +4,11 @@ import { Link, useNavigate } from "react-router";
 import { useCart } from "../features/cart/useCart";
 
 import {
+  recoverCheckoutAttempt,
+  CheckoutRecoveryError,
+} from "../services/checkoutRecoveryService";
+
+import {
   createOrder,
   OrderServiceError,
   type CreateOrderInput,
@@ -14,10 +19,12 @@ import {
   CheckoutAttemptError,
   getOrCreateCheckoutAttempt,
   bindCheckoutAttemptToOrder,
+  replaceCheckoutAttempt,
 } from "../services/checkoutAttemptService";
 
 import {
   createStripeCheckout,
+  StripeCheckoutError,
   saveCheckoutAuthorization,
 } from "../services/stripeCheckoutService";
 
@@ -96,7 +103,8 @@ function isValidPostalCode(value: string): boolean {
 function getCheckoutErrorMessage(error: unknown): string {
   if (
     error instanceof OrderServiceError ||
-    error instanceof CheckoutAttemptError
+    error instanceof CheckoutAttemptError ||
+    error instanceof CheckoutRecoveryError
   ) {
     return error.message;
   }
@@ -383,117 +391,212 @@ function CheckoutPage() {
       };
 
       // ------------------------------------------------------
-      // C. Persist or recover checkout attempt
+      // C. Load or create persistent checkout attempt
       // ------------------------------------------------------
 
-      const checkoutAttempt = await getOrCreateCheckoutAttempt(orderInput);
+      let checkoutAttempt = await getOrCreateCheckoutAttempt(orderInput);
+
+      const MAX_RECOVERIES = 1;
+
+      let recoveryCount = 0;
 
       // ------------------------------------------------------
-      // D. Atomically create or recover database order
+      // D. Safely replace an expired checkout attempt
       // ------------------------------------------------------
 
-      setSubmissionStage("creating-order");
+      async function recoverCurrentAttempt() {
+        if (recoveryCount >= MAX_RECOVERIES || !checkoutAttempt.orderId) {
+          throw new OrderServiceError("CHECKOUT_ATTEMPT_EXPIRED", 409);
+        }
 
-      const currentOrder = await createOrder(
-        orderInput,
-        checkoutAttempt.attemptId,
-      );
+        setSubmissionStage("creating-order");
 
-      // Associate the attempt with the actual order.
+        const replacement = await recoverCheckoutAttempt(
+          checkoutAttempt.attemptId,
+        );
 
-      bindCheckoutAttemptToOrder(
-        checkoutAttempt.attemptId,
-        currentOrder.orderId,
-      );
+        // Verify that the response belongs to the order
+        // currently associated with this checkout.
+
+        if (
+          replacement.originalOrderId !== checkoutAttempt.orderId.toLowerCase()
+        ) {
+          throw new CheckoutAttemptError("REPLACEMENT_CONFLICT");
+        }
+
+        // Persist the replacement before creating its order.
+
+        checkoutAttempt = replaceCheckoutAttempt(replacement);
+
+        recoveryCount += 1;
+      }
 
       // ------------------------------------------------------
-      // E. Recover previously completed payment
+      // E. Create, recover or replace checkout
       // ------------------------------------------------------
 
-      const hasConfirmedPayment =
-        currentOrder.paymentStatus === "paid" ||
-        currentOrder.paymentStatus === "refunded" ||
-        currentOrder.paymentStatus === "partially_refunded";
+      while (true) {
+        setSubmissionStage("creating-order");
 
-      if (hasConfirmedPayment) {
-        setSubmissionStage("recovering-order");
-
-        // First check whether persistent access already exists.
-        // Avoid issuing another access token unnecessarily.
-
-        let confirmation;
+        let currentOrder;
 
         try {
-          confirmation = await getOrderConfirmation(currentOrder.orderId);
-        } catch {
-          await createOrderAccess(
-            currentOrder.orderId,
-            currentOrder.checkoutToken,
+          currentOrder = await createOrder(
+            orderInput,
+            checkoutAttempt.attemptId,
+          );
+        } catch (error) {
+          // A previously created order may have exceeded
+          // its original checkout authorization lifetime.
+
+          if (
+            error instanceof OrderServiceError &&
+            error.code === "CHECKOUT_ATTEMPT_EXPIRED" &&
+            checkoutAttempt.orderId &&
+            recoveryCount < MAX_RECOVERIES
+          ) {
+            await recoverCurrentAttempt();
+
+            continue;
+          }
+
+          throw error;
+        }
+
+        // ----------------------------------------------------
+        // F. Bind the actual order to the active attempt
+        // ----------------------------------------------------
+
+        bindCheckoutAttemptToOrder(
+          checkoutAttempt.attemptId,
+          currentOrder.orderId,
+        );
+
+        checkoutAttempt = {
+          ...checkoutAttempt,
+
+          orderId: currentOrder.orderId,
+        };
+
+        // ----------------------------------------------------
+        // G. Recover previously confirmed payments
+        // ----------------------------------------------------
+
+        const hasConfirmedPayment =
+          currentOrder.paymentStatus === "paid" ||
+          currentOrder.paymentStatus === "refunded" ||
+          currentOrder.paymentStatus === "partially_refunded";
+
+        if (hasConfirmedPayment) {
+          setSubmissionStage("recovering-order");
+
+          let confirmation;
+
+          try {
+            confirmation = await getOrderConfirmation(currentOrder.orderId);
+          } catch {
+            await createOrderAccess(
+              currentOrder.orderId,
+              currentOrder.checkoutToken,
+            );
+
+            confirmation = await getOrderConfirmation(currentOrder.orderId);
+          }
+
+          if (confirmation.orderId !== currentOrder.orderId) {
+            throw new Error("Order confirmation mismatch");
+          }
+
+          await navigate(
+            `/checkout/success?order_id=${encodeURIComponent(
+              currentOrder.orderId,
+            )}`,
+            {
+              replace: true,
+            },
           );
 
-          confirmation = await getOrderConfirmation(currentOrder.orderId);
+          return;
         }
 
-        if (confirmation.orderId !== currentOrder.orderId) {
-          throw new Error("Order confirmation mismatch");
+        // ----------------------------------------------------
+        // H. Resume interrupted recovery
+        // ----------------------------------------------------
+
+        if (
+          currentOrder.paymentStatus === "pending" &&
+          currentOrder.orderStatus === "cancelled" &&
+          recoveryCount < MAX_RECOVERIES
+        ) {
+          await recoverCurrentAttempt();
+
+          continue;
         }
 
-        // The confirmation page will complete the
-        // matching checkout attempt.
+        // ----------------------------------------------------
+        // I. Verify order remains payable
+        // ----------------------------------------------------
 
-        await navigate(
-          `/checkout/success?order_id=${encodeURIComponent(
-            currentOrder.orderId,
-          )}`,
-          {
-            replace: true,
-          },
-        );
+        if (
+          currentOrder.paymentStatus !== "pending" ||
+          currentOrder.orderStatus !== "active"
+        ) {
+          throw new OrderServiceError("CHECKOUT_ATTEMPT_EXPIRED", 409);
+        }
+
+        // ----------------------------------------------------
+        // J. Create or reuse Stripe payment session
+        // ----------------------------------------------------
+
+        setSubmissionStage("creating-payment");
+
+        let checkout;
+
+        try {
+          checkout = await createStripeCheckout(currentOrder);
+        } catch (error) {
+          // A payment conflict does not automatically mean
+          // that the original session has expired.
+          //
+          // The recovery endpoint independently verifies
+          // Stripe and the database before allowing a
+          // replacement.
+
+          if (
+            error instanceof StripeCheckoutError &&
+            error.statusCode === 409 &&
+            recoveryCount < MAX_RECOVERIES
+          ) {
+            await recoverCurrentAttempt();
+
+            continue;
+          }
+
+          throw error;
+        }
+
+        // ----------------------------------------------------
+        // K. Preserve checkout authorization
+        // ----------------------------------------------------
+
+        saveCheckoutAuthorization({
+          orderId: currentOrder.orderId,
+
+          checkoutToken: currentOrder.checkoutToken,
+
+          sessionId: checkout.sessionId,
+        });
+
+        // ----------------------------------------------------
+        // L. Redirect to Stripe Checkout
+        // ----------------------------------------------------
+
+        setSubmissionStage("redirecting");
+
+        window.location.assign(checkout.url);
 
         return;
       }
-
-      // ------------------------------------------------------
-      // F. Verify order remains available for payment
-      // ------------------------------------------------------
-
-      if (
-        currentOrder.paymentStatus !== "pending" ||
-        currentOrder.orderStatus !== "active"
-      ) {
-        throw new OrderServiceError("CHECKOUT_ATTEMPT_EXPIRED", 409);
-      }
-
-      // ------------------------------------------------------
-      // G. Create or reuse Stripe payment session
-      // ------------------------------------------------------
-
-      setSubmissionStage("creating-payment");
-
-      const checkout = await createStripeCheckout(currentOrder);
-
-      // ------------------------------------------------------
-      // H. Preserve payment authorization
-      // ------------------------------------------------------
-
-      saveCheckoutAuthorization({
-        orderId: currentOrder.orderId,
-
-        checkoutToken: currentOrder.checkoutToken,
-
-        sessionId: checkout.sessionId,
-      });
-
-      // ------------------------------------------------------
-      // I. Redirect to Stripe Checkout
-      // ------------------------------------------------------
-
-      setSubmissionStage("redirecting");
-
-      // Do not remove the checkout attempt here.
-      // Do not clear the customer's cart here.
-
-      window.location.assign(checkout.url);
     } catch (error) {
       setSubmitError(getCheckoutErrorMessage(error));
 
