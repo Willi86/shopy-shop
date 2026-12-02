@@ -3,11 +3,21 @@ import { z } from "zod";
 const RESEND_EMAILS_URL = "https://api.resend.com/emails";
 const EMAIL_REQUEST_TIMEOUT_MS = 8000;
 
+// ============================================================
+// EMAIL SCHEMAS
+// ============================================================
+
 const emailPayloadSchema = z.strictObject({
   from: z.string().trim().min(1).max(500),
+
   to: z.array(z.email()).min(1).max(50),
+
+  reply_to: z.union([z.email(), z.array(z.email()).min(1).max(50)]).optional(),
+
   subject: z.string().min(1).max(998),
+
   html: z.string().min(1),
+
   text: z.string().min(1),
 });
 
@@ -16,6 +26,10 @@ const idempotencyKeySchema = z.string().min(1).max(256);
 const resendResponseSchema = z.object({
   id: z.string().min(1),
 });
+
+// ============================================================
+// EMAIL DELIVERY ERROR
+// ============================================================
 
 export class EmailDeliveryError extends Error {
   constructor(
@@ -39,21 +53,33 @@ export class EmailDeliveryError extends Error {
 // 1. BUILD THE COMPLETE EMAIL PAYLOAD
 // ============================================================
 
-export function createEmailPayload({ to, subject, html, text }) {
-  const from = process.env.EMAIL_FROM;
-
+export function createEmailPayload({
+  to,
+  subject,
+  html,
+  text,
+  replyTo,
+  from = process.env.EMAIL_FROM,
+}) {
   if (!from) {
     throw new EmailDeliveryError("Email sender is not configured", {
       code: "EMAIL_SENDER_NOT_CONFIGURED",
+      retryable: false,
     });
   }
 
   return emailPayloadSchema.parse({
     from,
+
     to: Array.isArray(to) ? to : [to],
+
     subject,
+
     html,
+
     text,
+
+    ...(replyTo !== undefined ? { reply_to: replyTo } : {}),
   });
 }
 
@@ -75,6 +101,7 @@ export async function sendPreparedEmail({ payload, idempotencyKey }) {
   if (!apiKey) {
     throw new EmailDeliveryError("Email provider is not configured", {
       code: "EMAIL_PROVIDER_NOT_CONFIGURED",
+      retryable: false,
     });
   }
 
@@ -87,13 +114,22 @@ export async function sendPreparedEmail({ payload, idempotencyKey }) {
   try {
     response = await fetch(RESEND_EMAILS_URL, {
       method: "POST",
+
       headers: {
         Authorization: `Bearer ${apiKey}`,
+
         "Content-Type": "application/json",
+
         "Idempotency-Key": validatedKey,
       },
+
       body: JSON.stringify(validatedPayload),
+
       signal: AbortSignal.timeout(EMAIL_REQUEST_TIMEOUT_MS),
+
+      cache: "no-store",
+
+      redirect: "error",
     });
   } catch {
     throw new EmailDeliveryError("Email provider request failed or timed out", {
@@ -126,7 +162,9 @@ export async function sendPreparedEmail({ payload, idempotencyKey }) {
 
     throw new EmailDeliveryError(`Email provider returned HTTP ${statusCode}`, {
       statusCode,
+
       retryable,
+
       code: "EMAIL_PROVIDER_REJECTED",
     });
   }
@@ -142,7 +180,9 @@ export async function sendPreparedEmail({ payload, idempotencyKey }) {
       "Email provider returned an invalid success response",
       {
         statusCode: response.status,
+
         retryable: true,
+
         code: "EMAIL_RESPONSE_INVALID",
       },
     );
@@ -155,12 +195,22 @@ export async function sendPreparedEmail({ payload, idempotencyKey }) {
 // 6. BACKWARD-COMPATIBLE EMAIL FUNCTION
 // ============================================================
 
-export async function sendEmail({ to, subject, html, text, idempotencyKey }) {
+export async function sendEmail({
+  to,
+  subject,
+  html,
+  text,
+  idempotencyKey,
+  replyTo,
+  from,
+}) {
   const payload = createEmailPayload({
     to,
     subject,
     html,
     text,
+    replyTo,
+    from,
   });
 
   return sendPreparedEmail({

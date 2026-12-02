@@ -2,6 +2,10 @@ import { createContext } from "react";
 
 import type { Session, User } from "@supabase/supabase-js";
 
+// ============================================================
+// AUTHENTICATION TYPES
+// ============================================================
+
 export type UserRole = "customer" | "admin";
 
 export type GithubAdmin = {
@@ -11,26 +15,45 @@ export type GithubAdmin = {
   role: "admin";
 };
 
+// ============================================================
+// AUTHENTICATION CONTEXT
+// ============================================================
+
 export type AuthContextValue = {
+  /**
+   * Supabase identity used by existing cart functionality.
+   * This identity never grants administrator permissions.
+   */
   user: User | null;
+
   session: Session | null;
 
   /**
-   * Supabase role for customer authentication,
-   * or "admin" when authenticated through GitHub.
+   * Administrator permissions are derived exclusively
+   * from a verified backend GitHub session.
    */
   role: UserRole | null;
 
-  /**
-   * GitHub admin identity.
-   * This is present only for an authenticated GitHub administrator.
-   */
   githubAdmin: GithubAdmin | null;
+
+  isAdmin: boolean;
 
   isLoading: boolean;
 
   isAnonymous: boolean;
+
   isLoggedIn: boolean;
+
+  /**
+   * Indicates that the administrator session could
+   * not be verified because the backend was unavailable.
+   */
+  adminSessionError: string | null;
+
+  /**
+   * Revalidate the administrator session with the backend.
+   */
+  refreshAdminSession: () => Promise<void>;
 
   signOut: () => Promise<void>;
 };

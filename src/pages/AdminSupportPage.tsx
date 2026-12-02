@@ -1,9 +1,12 @@
 import {
+  useCallback,
   useEffect,
   useMemo,
+  useRef,
   useState,
-  type ChangeEvent,
+  type FormEvent,
 } from "react";
+
 import { Link } from "react-router";
 
 import { useToast } from "../components/ui/useToast";
@@ -13,6 +16,7 @@ import {
   addAdminSupportReply,
   getAdminSupportTickets,
   getSupportTicketMessages,
+  retryAdminSupportReply,
   updateSupportTicket,
   type AdminSupportTicket,
   type SupportTicketMessage,
@@ -20,1129 +24,1548 @@ import {
   type SupportTicketStatus,
 } from "../services/adminSupportService";
 
+// ============================================================
+// TYPES
+// ============================================================
+
 type TicketDraft = {
   status: SupportTicketStatus;
   priority: SupportTicketPriority;
 };
 
-type StatusFilter =
-  | "all"
-  | SupportTicketStatus;
+type StatusFilter = "all" | SupportTicketStatus;
 
-const statusOptions: {
-  value: SupportTicketStatus;
-  label: string;
-}[] = [
-  {
-    value: "new",
-    label: "Nytt",
-  },
-  {
-    value: "open",
-    label: "Öppet",
-  },
-  {
-    value: "waiting_for_customer",
-    label: "Väntar på kund",
-  },
-  {
-    value: "resolved",
-    label: "Löst",
-  },
-  {
-    value: "closed",
-    label: "Stängt",
-  },
-];
+type PriorityFilter = "all" | SupportTicketPriority;
 
-const priorityOptions: {
-  value: SupportTicketPriority;
-  label: string;
-}[] = [
-  {
-    value: "low",
-    label: "Låg",
-  },
-  {
-    value: "normal",
-    label: "Normal",
-  },
-  {
-    value: "high",
-    label: "Hög",
-  },
-  {
-    value: "urgent",
-    label: "Akut",
-  },
-];
+type ActiveOperation = "save" | "send" | "retry" | null;
 
-const statusLabels: Record<
-  SupportTicketStatus,
-  string
-> = {
-  new: "Nytt",
-  open: "Öppet",
-  waiting_for_customer:
-    "Väntar på kund",
-  resolved: "Löst",
-  closed: "Stängt",
+// ============================================================
+// CONFIGURATION
+// ============================================================
+
+const STATUS_LABELS: Record<SupportTicketStatus, string> = {
+  new: "Nueva",
+  open: "Abierta",
+  waiting_for_customer: "Esperando al cliente",
+  resolved: "Resuelta",
+  closed: "Cerrada",
 };
 
-const priorityLabels: Record<
-  SupportTicketPriority,
-  string
-> = {
-  low: "Låg",
+const PRIORITY_LABELS: Record<SupportTicketPriority, string> = {
+  low: "Baja",
   normal: "Normal",
-  high: "Hög",
-  urgent: "Akut",
+  high: "Alta",
+  urgent: "Urgente",
 };
 
-function formatDate(
-  value: string | null,
-): string {
+const STATUS_STYLES: Record<SupportTicketStatus, string> = {
+  new: "bg-[#F2D3C9] text-[#75483D]",
+  open: "bg-[#EED4BB] text-[#765238]",
+  waiting_for_customer: "bg-[#CBD5D6] text-[#40575B]",
+  resolved: "bg-[#C7D0C5] text-[#40543E]",
+  closed: "bg-stone-100 text-stone-600",
+};
+
+const PRIORITY_STYLES: Record<SupportTicketPriority, string> = {
+  low: "bg-stone-100 text-stone-600",
+  normal: "bg-[#FAF5F2] text-[#746A65]",
+  high: "bg-amber-100 text-amber-800",
+  urgent: "bg-red-100 text-red-800",
+};
+
+const STATUS_OPTIONS = Object.entries(STATUS_LABELS) as [
+  SupportTicketStatus,
+  string,
+][];
+
+const PRIORITY_OPTIONS = Object.entries(PRIORITY_LABELS) as [
+  SupportTicketPriority,
+  string,
+][];
+
+const REPLY_RETRY_WINDOW_MS = 23 * 60 * 60 * 1000;
+
+const INPUT_CLASS =
+  "w-full rounded-xl border border-[#E5DDD8] bg-white " +
+  "px-3.5 py-3 text-sm text-[#3A3531] outline-none " +
+  "transition focus:border-[#9C827D] focus:ring-2 " +
+  "focus:ring-[#CDB5B1]/30 disabled:opacity-60";
+
+const PRIMARY_BUTTON =
+  "inline-flex min-h-11 items-center justify-center gap-2 " +
+  "rounded-xl bg-[#3A3531] px-5 py-3 text-sm font-semibold " +
+  "text-white transition hover:bg-[#514843] " +
+  "focus-visible:outline-2 focus-visible:outline-offset-2 " +
+  "focus-visible:outline-[#3A3531] " +
+  "disabled:cursor-not-allowed disabled:opacity-40";
+
+const SECONDARY_BUTTON =
+  "inline-flex min-h-11 items-center justify-center gap-2 " +
+  "rounded-xl border border-[#E5DDD8] bg-white px-4 py-2.5 " +
+  "text-sm font-medium text-[#3A3531] transition " +
+  "hover:bg-[#FAF5F2] focus-visible:outline-2 " +
+  "focus-visible:outline-[#9C827D] " +
+  "disabled:cursor-not-allowed disabled:opacity-40";
+
+// ============================================================
+// HELPERS
+// ============================================================
+
+function formatDate(value: string | null): string {
   if (!value) {
     return "—";
   }
 
-  return new Date(value).toLocaleString(
-    "sv-SE",
-  );
+  const date = new Date(value);
+
+  if (Number.isNaN(date.getTime())) {
+    return "—";
+  }
+
+  return new Intl.DateTimeFormat("es-ES", {
+    dateStyle: "medium",
+    timeStyle: "short",
+    timeZone: "Europe/Madrid",
+  }).format(date);
 }
 
-function createTicketDraft(
-  ticket: AdminSupportTicket,
-): TicketDraft {
+function getErrorMessage(error: unknown): string {
+  return error instanceof Error
+    ? error.message
+    : "Se ha producido un error inesperado.";
+}
+
+function normalizeSearch(value: string): string {
+  return value
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .trim();
+}
+
+function createTicketDraft(ticket: AdminSupportTicket): TicketDraft {
   return {
     status: ticket.status,
     priority: ticket.priority,
   };
 }
 
+function getInitials(name: string): string {
+  return (
+    name
+      .trim()
+      .split(/\s+/)
+      .filter(Boolean)
+      .slice(0, 2)
+      .map((part) => part.charAt(0).toUpperCase())
+      .join("") || "C"
+  );
+}
+
+function canRetryMessage(
+  message: SupportTicketMessage,
+  adminId: string | undefined,
+): boolean {
+  const createdAt = Date.parse(message.createdAt);
+
+  return (
+    message.senderType === "admin" &&
+    Boolean(adminId) &&
+    message.githubAdminId === adminId &&
+    Boolean(message.replyRequestId) &&
+    Number.isFinite(createdAt) &&
+    Date.now() - createdAt < REPLY_RETRY_WINDOW_MS &&
+    (message.emailDeliveryStatus === "pending" ||
+      message.emailDeliveryStatus === "failed")
+  );
+}
+
+// ============================================================
+// SMALL UI COMPONENTS
+// ============================================================
+
+function StatusBadge({ status }: { status: SupportTicketStatus }) {
+  return (
+    <span
+      className={`inline-flex rounded-full px-2.5 py-1 text-xs font-medium ${STATUS_STYLES[status]}`}
+    >
+      {STATUS_LABELS[status]}
+    </span>
+  );
+}
+
+function PriorityBadge({ priority }: { priority: SupportTicketPriority }) {
+  return (
+    <span
+      className={`inline-flex rounded-full px-2.5 py-1 text-xs font-medium ${PRIORITY_STYLES[priority]}`}
+    >
+      {PRIORITY_LABELS[priority]}
+    </span>
+  );
+}
+
+function Spinner() {
+  return (
+    <span
+      aria-hidden="true"
+      className="inline-block size-4 animate-spin rounded-full border-2 border-current border-r-transparent"
+    />
+  );
+}
+
+function DeliveryIndicator({ message }: { message: SupportTicketMessage }) {
+  if (message.senderType !== "admin") {
+    return null;
+  }
+
+  switch (message.emailDeliveryStatus) {
+    case "sent":
+      return (
+        <span
+          title="Correo aceptado por el proveedor de email"
+          className="text-xs font-medium text-emerald-800"
+        >
+          ✓ Enviado
+        </span>
+      );
+
+    case "pending":
+      return (
+        <span className="text-xs font-medium text-amber-800">
+          Envío pendiente
+        </span>
+      );
+
+    case "failed":
+      return (
+        <span className="text-xs font-medium text-red-700">
+          Envío no confirmado
+        </span>
+      );
+
+    default:
+      return (
+        <span className="text-xs text-stone-500">Envío sin verificar</span>
+      );
+  }
+}
+
+function EmptyConversation() {
+  return (
+    <div className="flex min-h-96 flex-col items-center justify-center px-6 py-16 text-center">
+      <div className="flex size-20 items-center justify-center rounded-full bg-[#FAF5F2] text-[#9C827D]">
+        <svg
+          aria-hidden="true"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="1.4"
+          className="size-9"
+        >
+          <path
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5Z"
+          />
+        </svg>
+      </div>
+
+      <h2 className="mt-5 font-serif text-2xl text-[#3A3531]">
+        Cada conversación importa
+      </h2>
+
+      <p className="mt-3 max-w-xs text-sm leading-6 text-[#746A65]">
+        Selecciona una consulta de la bandeja de entrada para ver los mensajes y
+        responder al cliente.
+      </p>
+    </div>
+  );
+}
+
+// ============================================================
+// PAGE
+// ============================================================
+
 function AdminSupportPage() {
-  const { user, role } = useAuth();
+  const { githubAdmin } = useAuth();
+
   const { showToast } = useToast();
 
-  const [tickets, setTickets] =
-    useState<AdminSupportTicket[]>([]);
+  const [tickets, setTickets] = useState<AdminSupportTicket[]>([]);
 
-  const [selectedTicketId, setSelectedTicketId] =
-    useState<string | null>(null);
+  const [selectedTicketId, setSelectedTicketId] = useState<string | null>(null);
 
-  const [messages, setMessages] =
-    useState<SupportTicketMessage[]>([]);
+  const [messages, setMessages] = useState<SupportTicketMessage[]>([]);
 
-  const [draft, setDraft] =
-    useState<TicketDraft | null>(null);
+  const [draft, setDraft] = useState<TicketDraft | null>(null);
 
-  const [reply, setReply] =
-    useState("");
+  const [reply, setReply] = useState("");
 
-  const [statusFilter, setStatusFilter] =
-    useState<StatusFilter>("all");
+  const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
 
-  const [searchQuery, setSearchQuery] =
-    useState("");
+  const [priorityFilter, setPriorityFilter] = useState<PriorityFilter>("all");
 
-  const [isLoading, setIsLoading] =
-    useState(true);
+  const [searchQuery, setSearchQuery] = useState("");
 
-  const [isLoadingMessages, setIsLoadingMessages] =
-    useState(false);
+  const [isLoading, setIsLoading] = useState(true);
 
-  const [isSaving, setIsSaving] =
-    useState(false);
+  const [isLoadingMessages, setIsLoadingMessages] = useState(false);
 
-  const [isSendingReply, setIsSendingReply] =
-    useState(false);
+  const [activeOperation, setActiveOperation] = useState<ActiveOperation>(null);
 
-  const [error, setError] =
-    useState<string | null>(null);
+  const [retryingMessageId, setRetryingMessageId] = useState<string | null>(
+    null,
+  );
+
+  const [error, setError] = useState<string | null>(null);
+
+  const [conversationError, setConversationError] = useState<string | null>(
+    null,
+  );
+
+  const [showMobileConversation, setShowMobileConversation] = useState(false);
+
+  const [ticketRefreshVersion, setTicketRefreshVersion] = useState(0);
+
+  const [messageRefreshVersion, setMessageRefreshVersion] = useState(0);
+
+  const operationLock = useRef(false);
+
+  const conversationEndRef = useRef<HTMLDivElement | null>(null);
+
+  const replyInputRef = useRef<HTMLTextAreaElement | null>(null);
 
   const selectedTicket =
-    tickets.find(
-      (ticket) =>
-        ticket.id === selectedTicketId,
-    ) ?? null;
+    tickets.find((ticket) => ticket.id === selectedTicketId) ?? null;
 
-  const filteredTickets =
-    useMemo(() => {
-      const normalizedSearch =
-        searchQuery
-          .trim()
-          .toLowerCase();
+  const isBusy = activeOperation !== null;
 
-      return tickets.filter(
-        (ticket) => {
-          if (
-            statusFilter !== "all" &&
-            ticket.status !== statusFilter
-          ) {
-            return false;
-          }
+  const hasUnsavedChanges = Boolean(
+    selectedTicket &&
+    draft &&
+    (draft.status !== selectedTicket.status ||
+      draft.priority !== selectedTicket.priority),
+  );
 
-          if (!normalizedSearch) {
-            return true;
-          }
+  // ==========================================================
+  // FILTERS AND STATISTICS
+  // ==========================================================
 
-          const searchableValue = [
-            String(ticket.ticketNumber),
-            ticket.customerName,
-            ticket.customerEmail,
-            ticket.subject,
-            ticket.orderId ?? "",
-          ]
-            .join(" ")
-            .toLowerCase();
+  const filteredTickets = useMemo(() => {
+    const query = normalizeSearch(searchQuery);
 
-          return searchableValue.includes(
-            normalizedSearch,
-          );
-        },
+    return tickets.filter((ticket) => {
+      if (statusFilter !== "all" && ticket.status !== statusFilter) {
+        return false;
+      }
+
+      if (priorityFilter !== "all" && ticket.priority !== priorityFilter) {
+        return false;
+      }
+
+      if (!query) {
+        return true;
+      }
+
+      const searchableValue = normalizeSearch(
+        [
+          String(ticket.ticketNumber),
+          ticket.customerName,
+          ticket.customerEmail,
+          ticket.subject,
+          ticket.orderId ?? "",
+        ].join(" "),
       );
-    }, [
-      tickets,
-      searchQuery,
-      statusFilter,
-    ]);
 
-  const ticketCounts =
-    useMemo(() => {
-      return {
-        all: tickets.length,
+      return searchableValue.includes(query);
+    });
+  }, [tickets, searchQuery, statusFilter, priorityFilter]);
 
-        new: tickets.filter(
-          (ticket) =>
-            ticket.status === "new",
-        ).length,
+  const counts = useMemo(
+    () => ({
+      all: tickets.length,
 
-        open: tickets.filter(
-          (ticket) =>
-            ticket.status === "open",
-        ).length,
+      new: tickets.filter((ticket) => ticket.status === "new").length,
 
-        waiting: tickets.filter(
-          (ticket) =>
-            ticket.status ===
-            "waiting_for_customer",
-        ).length,
+      open: tickets.filter((ticket) => ticket.status === "open").length,
 
-        resolved: tickets.filter(
-          (ticket) =>
-            ticket.status === "resolved",
-        ).length,
-      };
-    }, [tickets]);
+      waiting: tickets.filter(
+        (ticket) => ticket.status === "waiting_for_customer",
+      ).length,
+
+      resolved: tickets.filter((ticket) => ticket.status === "resolved").length,
+
+      urgent: tickets.filter(
+        (ticket) =>
+          ticket.priority === "urgent" &&
+          ticket.status !== "closed" &&
+          ticket.status !== "resolved",
+      ).length,
+    }),
+    [tickets],
+  );
+
+  // ==========================================================
+  // LOAD TICKETS
+  // ==========================================================
 
   useEffect(() => {
-    let cancelled = false;
+    const controller = new AbortController();
 
-    getAdminSupportTickets()
+    getAdminSupportTickets(controller.signal)
       .then((data) => {
-        if (cancelled) {
+        if (controller.signal.aborted) {
           return;
         }
 
         setTickets(data);
+        setError(null);
       })
-      .catch((loadError) => {
-        if (cancelled) {
-          return;
+      .catch((loadError: unknown) => {
+        if (!controller.signal.aborted) {
+          setError(getErrorMessage(loadError));
         }
-
-        setError(
-          loadError instanceof Error
-            ? loadError.message
-            : "Kunde inte ladda supportärenden.",
-        );
       })
       .finally(() => {
-        if (!cancelled) {
+        if (!controller.signal.aborted) {
           setIsLoading(false);
         }
       });
 
-    return () => {
-      cancelled = true;
-    };
+    return () => controller.abort();
+  }, [ticketRefreshVersion]);
+
+  // ==========================================================
+  // LOAD CONVERSATION
+  // ==========================================================
+
+  useEffect(() => {
+    if (!selectedTicketId) {
+      return;
+    }
+
+    const controller = new AbortController();
+
+    getSupportTicketMessages(selectedTicketId, controller.signal)
+      .then((data) => {
+        if (controller.signal.aborted) {
+          return;
+        }
+
+        setMessages(data);
+        setConversationError(null);
+      })
+      .catch((loadError: unknown) => {
+        if (!controller.signal.aborted) {
+          setConversationError(getErrorMessage(loadError));
+        }
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) {
+          setIsLoadingMessages(false);
+        }
+      });
+
+    return () => controller.abort();
+  }, [selectedTicketId, messageRefreshVersion]);
+
+  // ==========================================================
+  // SCROLL TO LATEST MESSAGE
+  // ==========================================================
+
+  useEffect(() => {
+    if (!isLoadingMessages && messages.length > 0) {
+      conversationEndRef.current?.scrollIntoView({
+        block: "nearest",
+        behavior: "instant",
+      });
+    }
+  }, [messages.length, isLoadingMessages, showMobileConversation]);
+
+  // ==========================================================
+  // REFRESH
+  // ==========================================================
+
+  const refreshTickets = useCallback(() => {
+    setIsLoading(true);
+    setError(null);
+
+    setTicketRefreshVersion((version) => version + 1);
   }, []);
 
-  async function reloadTickets() {
-    const data =
-      await getAdminSupportTickets();
+  const refreshConversation = useCallback(() => {
+    setIsLoadingMessages(true);
+    setConversationError(null);
 
-    setTickets(data);
+    setMessageRefreshVersion((version) => version + 1);
+  }, []);
 
-    return data;
-  }
+  function refreshWorkspace() {
+    if (isBusy || operationLock.current) {
+      return;
+    }
 
-  async function loadTicket(
-    ticket: AdminSupportTicket,
-  ) {
-    try {
-      setSelectedTicketId(ticket.id);
-      setDraft(
-        createTicketDraft(ticket),
-      );
+    refreshTickets();
 
-      setReply("");
-      setIsLoadingMessages(true);
-
-      const ticketMessages =
-        await getSupportTicketMessages(
-          ticket.id,
-        );
-
-      setMessages(ticketMessages);
-    } catch (loadError) {
-      showToast({
-        title:
-          "Kunde inte öppna ärendet",
-
-        description:
-          loadError instanceof Error
-            ? loadError.message
-            : "Ett oväntat fel inträffade.",
-
-        variant: "error",
-      });
-    } finally {
-      setIsLoadingMessages(false);
+    if (selectedTicketId) {
+      refreshConversation();
     }
   }
 
-  function closeTicket() {
-    setSelectedTicketId(null);
-    setDraft(null);
+  // ==========================================================
+  // SELECT TICKET
+  // ==========================================================
+
+  function selectTicket(ticket: AdminSupportTicket) {
+    if (isBusy || operationLock.current) {
+      return;
+    }
+
+    if (ticket.id === selectedTicketId) {
+      setShowMobileConversation(true);
+      return;
+    }
+
+    if (reply.trim() || hasUnsavedChanges) {
+      const confirmed = window.confirm(
+        "Tienes cambios sin guardar. ¿Quieres abrir otra consulta?",
+      );
+
+      if (!confirmed) {
+        return;
+      }
+    }
+
+    setSelectedTicketId(ticket.id);
+    setDraft(createTicketDraft(ticket));
     setMessages([]);
     setReply("");
+    setConversationError(null);
+    setIsLoadingMessages(true);
+    setShowMobileConversation(true);
   }
 
-  function handleStatusChange(
-    event: ChangeEvent<HTMLSelectElement>,
-  ) {
-    const value =
-      event.target
-        .value as SupportTicketStatus;
-
-    setDraft((currentDraft) =>
-      currentDraft
-        ? {
-            ...currentDraft,
-            status: value,
-          }
-        : currentDraft,
-    );
-  }
-
-  function handlePriorityChange(
-    event: ChangeEvent<HTMLSelectElement>,
-  ) {
-    const value =
-      event.target
-        .value as SupportTicketPriority;
-
-    setDraft((currentDraft) =>
-      currentDraft
-        ? {
-            ...currentDraft,
-            priority: value,
-          }
-        : currentDraft,
-    );
-  }
+  // ==========================================================
+  // SAVE TICKET
+  // ==========================================================
 
   async function handleSaveTicket() {
     if (
       !selectedTicket ||
-      !draft
+      !draft ||
+      !hasUnsavedChanges ||
+      operationLock.current
     ) {
       return;
     }
 
+    operationLock.current = true;
+
+    setActiveOperation("save");
+
     try {
-      setIsSaving(true);
-
       await updateSupportTicket({
-        ticketId:
-          selectedTicket.id,
-
+        ticketId: selectedTicket.id,
         status: draft.status,
         priority: draft.priority,
       });
 
-      const updatedTickets =
-        await reloadTickets();
+      // Reflect the confirmed mutation immediately.
 
-      const updatedTicket =
-        updatedTickets.find(
-          (ticket) =>
-            ticket.id ===
-            selectedTicket.id,
-        );
+      setTickets((current) =>
+        current.map((ticket) =>
+          ticket.id === selectedTicket.id
+            ? {
+                ...ticket,
+                status: draft.status,
+                priority: draft.priority,
+              }
+            : ticket,
+        ),
+      );
 
-      if (updatedTicket) {
-        setDraft(
-          createTicketDraft(
-            updatedTicket,
-          ),
-        );
-      }
+      refreshTickets();
 
       showToast({
-        title:
-          "Supportärendet har uppdaterats",
-
-        description:
-          `Ärende #${selectedTicket.ticketNumber} har sparats.`,
-
+        title: "Consulta actualizada",
+        description: `Se han guardado los cambios de la consulta #${selectedTicket.ticketNumber}.`,
         variant: "success",
       });
     } catch (saveError) {
       showToast({
-        title:
-          "Kunde inte uppdatera ärendet",
-
-        description:
-          saveError instanceof Error
-            ? saveError.message
-            : "Ett oväntat fel inträffade.",
-
+        title: "No se han guardado los cambios",
+        description: getErrorMessage(saveError),
         variant: "error",
       });
     } finally {
-      setIsSaving(false);
+      operationLock.current = false;
+      setActiveOperation(null);
     }
   }
 
-  async function handleSendReply() {
-    if (!selectedTicket) {
+  // ==========================================================
+  // SEND REPLY
+  // ==========================================================
+
+  async function handleSendReply(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+
+    if (
+      !selectedTicket ||
+      selectedTicket.status === "closed" ||
+      isLoadingMessages ||
+      conversationError ||
+      operationLock.current
+    ) {
       return;
     }
 
-    const trimmedReply =
-      reply.trim();
+    const message = reply.trim();
 
-    if (!trimmedReply) {
+    if (message.length < 1 || message.length > 5000) {
+      return;
+    }
+
+    // Existing unconfirmed messages must use their
+    // original request identifiers.
+
+    const existingUnconfirmedReply = messages.find(
+      (item) =>
+        item.senderType === "admin" &&
+        item.message === message &&
+        (item.emailDeliveryStatus === "pending" ||
+          item.emailDeliveryStatus === "failed"),
+    );
+
+    if (existingUnconfirmedReply) {
       showToast({
-        title: "Skriv ett svar",
+        title: "Ya existe una respuesta pendiente",
         description:
-          "Svaret kan inte vara tomt.",
+          "Utiliza la opción de reintento de la conversación para evitar duplicados.",
         variant: "error",
       });
 
       return;
     }
+
+    operationLock.current = true;
+
+    setActiveOperation("send");
 
     try {
-      setIsSendingReply(true);
+      await addAdminSupportReply(selectedTicket.id, message);
 
-      await addAdminSupportReply(
-        selectedTicket.id,
-        trimmedReply,
-      );
-
-      /*
-       * A new ticket becomes open automatically from
-       * the admin workflow when the first reply is sent.
-       */
-      if (
-        selectedTicket.status === "new"
-      ) {
-        await updateSupportTicket({
-          ticketId:
-            selectedTicket.id,
-
-          status: "open",
-
-          priority:
-            draft?.priority ??
-            selectedTicket.priority,
-        });
-      }
-
-      const [
-        updatedMessages,
-        updatedTickets,
-      ] = await Promise.all([
-        getSupportTicketMessages(
-          selectedTicket.id,
-        ),
-
-        getAdminSupportTickets(),
-      ]);
-
-      setMessages(updatedMessages);
-      setTickets(updatedTickets);
       setReply("");
 
-      const updatedTicket =
-        updatedTickets.find(
-          (ticket) =>
-            ticket.id ===
-            selectedTicket.id,
-        );
-
-      if (updatedTicket) {
-        setDraft(
-          createTicketDraft(
-            updatedTicket,
-          ),
-        );
-      }
-
       showToast({
-        title: "Svar sparat",
-        description:
-          `Ditt svar har lagts till i ärende #${selectedTicket.ticketNumber}.`,
+        title: "Respuesta enviada",
+        description: "El proveedor de correo ha aceptado tu respuesta.",
         variant: "success",
       });
-    } catch (replyError) {
+    } catch (sendError) {
       showToast({
-        title:
-          "Kunde inte skicka svaret",
-
-        description:
-          replyError instanceof Error
-            ? replyError.message
-            : "Ett oväntat fel inträffade.",
-
+        title: "Envío no confirmado",
+        description: getErrorMessage(sendError),
         variant: "error",
       });
+
+      // Preserve the draft and its request identifier.
     } finally {
-      setIsSendingReply(false);
+      // Refresh even after failure because the reply
+      // may already have been saved by the backend.
+
+      refreshConversation();
+      refreshTickets();
+
+      operationLock.current = false;
+      setActiveOperation(null);
     }
   }
 
+  // ==========================================================
+  // RETRY SAVED REPLY
+  // ==========================================================
+
+  async function handleRetryReply(message: SupportTicketMessage) {
+    if (
+      operationLock.current ||
+      selectedTicket?.status === "closed" ||
+      !canRetryMessage(message, githubAdmin?.id)
+    ) {
+      return;
+    }
+
+    operationLock.current = true;
+
+    setActiveOperation("retry");
+
+    setRetryingMessageId(message.id);
+
+    try {
+      await retryAdminSupportReply(message);
+
+      setReply((current) =>
+        current.trim() === message.message ? "" : current,
+      );
+
+      showToast({
+        title: "Respuesta enviada",
+        description: "Se ha confirmado el envío de la respuesta pendiente.",
+        variant: "success",
+      });
+    } catch (retryError) {
+      showToast({
+        title: "No se ha confirmado el envío",
+        description: getErrorMessage(retryError),
+        variant: "error",
+      });
+    } finally {
+      refreshConversation();
+      refreshTickets();
+
+      operationLock.current = false;
+      setActiveOperation(null);
+      setRetryingMessageId(null);
+    }
+  }
+
+  // ==========================================================
+  // STATISTIC CARDS
+  // ==========================================================
+
+  const statistics: {
+    label: string;
+    count: number;
+    filter: StatusFilter;
+    color: string;
+  }[] = [
+    {
+      label: "Todas",
+      count: counts.all,
+      filter: "all",
+      color: "bg-white",
+    },
+    {
+      label: "Nuevas",
+      count: counts.new,
+      filter: "new",
+      color: "bg-[#F2D3C9]",
+    },
+    {
+      label: "Abiertas",
+      count: counts.open,
+      filter: "open",
+      color: "bg-[#EED4BB]",
+    },
+    {
+      label: "En espera",
+      count: counts.waiting,
+      filter: "waiting_for_customer",
+      color: "bg-[#CBD5D6]",
+    },
+    {
+      label: "Resueltas",
+      count: counts.resolved,
+      filter: "resolved",
+      color: "bg-[#C7D0C5]",
+    },
+  ];
+
+  // ==========================================================
+  // RENDER
+  // ==========================================================
+
   return (
-    <main className="mx-auto w-full max-w-7xl flex-1 px-6 py-10 lg:py-12">
-      <div className="flex flex-col gap-6 border-b border-slate-200 pb-8 lg:flex-row lg:items-end lg:justify-between">
-        <div>
-          <p className="text-sm font-bold uppercase tracking-[0.2em] text-slate-500">
-            Adminpanel
-          </p>
+    <main className="min-h-screen flex-1 bg-[#FAF5F2] text-[#3A3531]">
+      <div className="mx-auto max-w-[1600px] px-4 py-8 sm:px-6 lg:px-10 lg:py-12">
+        {/* PAGE HEADER */}
 
-          <h1 className="mt-2 text-4xl font-bold tracking-tight text-slate-950">
-            Support
-          </h1>
-
-          <p className="mt-3 text-slate-600">
-            Inloggad som {user?.email}
-          </p>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-3">
-          <Link
-            to="/admin"
-            className="rounded-xl border border-slate-200 bg-white px-4 py-2.5 text-sm font-semibold text-slate-700 transition-[background-color,transform] hover:bg-slate-50 active:scale-[0.98]"
-          >
-            Ordrar
-          </Link>
-
-          <Link
-            to="/admin/products"
-            className="rounded-xl border border-slate-200 bg-white px-4 py-2.5 text-sm font-semibold text-slate-700 transition-[background-color,transform] hover:bg-slate-50 active:scale-[0.98]"
-          >
-            Produkter
-          </Link>
-
-          <span className="rounded-full bg-slate-950 px-3 py-1.5 text-sm font-semibold capitalize text-white">
-            {role}
-          </span>
-        </div>
-      </div>
-
-      <section className="mt-8 grid gap-3 sm:grid-cols-2 xl:grid-cols-5">
-        <button
-          type="button"
-          onClick={() =>
-            setStatusFilter("all")
-          }
-          className={`rounded-2xl border p-4 text-left transition ${
-            statusFilter === "all"
-              ? "border-slate-950 bg-slate-950 text-white"
-              : "border-slate-200 bg-white hover:border-slate-300"
-          }`}
-        >
-          <p className="text-sm font-semibold opacity-70">
-            Alla
-          </p>
-
-          <p className="mt-1 text-2xl font-bold">
-            {ticketCounts.all}
-          </p>
-        </button>
-
-        <button
-          type="button"
-          onClick={() =>
-            setStatusFilter("new")
-          }
-          className={`rounded-2xl border p-4 text-left transition ${
-            statusFilter === "new"
-              ? "border-slate-950 bg-slate-950 text-white"
-              : "border-slate-200 bg-white hover:border-slate-300"
-          }`}
-        >
-          <p className="text-sm font-semibold opacity-70">
-            Nya
-          </p>
-
-          <p className="mt-1 text-2xl font-bold">
-            {ticketCounts.new}
-          </p>
-        </button>
-
-        <button
-          type="button"
-          onClick={() =>
-            setStatusFilter("open")
-          }
-          className={`rounded-2xl border p-4 text-left transition ${
-            statusFilter === "open"
-              ? "border-slate-950 bg-slate-950 text-white"
-              : "border-slate-200 bg-white hover:border-slate-300"
-          }`}
-        >
-          <p className="text-sm font-semibold opacity-70">
-            Öppna
-          </p>
-
-          <p className="mt-1 text-2xl font-bold">
-            {ticketCounts.open}
-          </p>
-        </button>
-
-        <button
-          type="button"
-          onClick={() =>
-            setStatusFilter(
-              "waiting_for_customer",
-            )
-          }
-          className={`rounded-2xl border p-4 text-left transition ${
-            statusFilter ===
-            "waiting_for_customer"
-              ? "border-slate-950 bg-slate-950 text-white"
-              : "border-slate-200 bg-white hover:border-slate-300"
-          }`}
-        >
-          <p className="text-sm font-semibold opacity-70">
-            Väntar
-          </p>
-
-          <p className="mt-1 text-2xl font-bold">
-            {ticketCounts.waiting}
-          </p>
-        </button>
-
-        <button
-          type="button"
-          onClick={() =>
-            setStatusFilter("resolved")
-          }
-          className={`rounded-2xl border p-4 text-left transition ${
-            statusFilter === "resolved"
-              ? "border-slate-950 bg-slate-950 text-white"
-              : "border-slate-200 bg-white hover:border-slate-300"
-          }`}
-        >
-          <p className="text-sm font-semibold opacity-70">
-            Lösta
-          </p>
-
-          <p className="mt-1 text-2xl font-bold">
-            {ticketCounts.resolved}
-          </p>
-        </button>
-      </section>
-
-      <div className="mt-6">
-        <label
-          htmlFor="support-search"
-          className="sr-only"
-        >
-          Sök supportärende
-        </label>
-
-        <input
-          id="support-search"
-          type="search"
-          value={searchQuery}
-          onChange={(event) =>
-            setSearchQuery(
-              event.target.value,
-            )
-          }
-          placeholder="Sök på ärendenummer, kund, e-post, ämne eller order-ID..."
-          className="w-full rounded-2xl border border-slate-300 bg-white px-5 py-3.5 outline-none transition focus:border-slate-950 focus:ring-2 focus:ring-slate-950/10"
-        />
-      </div>
-
-      {isLoading && (
-        <div className="mt-6 space-y-4">
-          {Array.from({
-            length: 4,
-          }).map((_, index) => (
-            <div
-              key={index}
-              className="h-36 animate-pulse rounded-3xl bg-slate-200"
-            />
-          ))}
-        </div>
-      )}
-
-      {error && (
-        <div className="mt-6 rounded-2xl border border-red-200 bg-red-50 p-5 text-red-700">
-          {error}
-        </div>
-      )}
-
-      {!isLoading &&
-        !error &&
-        filteredTickets.length ===
-          0 && (
-          <div className="mt-6 rounded-3xl border border-slate-200 bg-white p-10 text-center">
-            <h2 className="text-xl font-bold text-slate-950">
-              Inga supportärenden
-            </h2>
-
-            <p className="mt-2 text-slate-600">
-              Det finns inga ärenden som
-              matchar filtret.
+        <header className="flex flex-col gap-6 lg:flex-row lg:items-end lg:justify-between">
+          <div>
+            <p className="text-xs font-semibold uppercase tracking-[0.24em] text-[#746A65]">
+              SururHome / Administración
             </p>
+
+            <h1 className="mt-3 font-serif text-4xl tracking-tight sm:text-5xl">
+              Atención al cliente
+            </h1>
+
+            <p className="mt-3 max-w-xl text-sm leading-6 text-[#746A65]">
+              Gestiona las consultas y ofrece una atención cercana, personal y
+              de confianza.
+            </p>
+
+            {githubAdmin && (
+              <div className="mt-4 flex flex-wrap items-center gap-2 text-xs">
+                <span className="size-2 rounded-full bg-emerald-600" />
+
+                <span className="font-medium">@{githubAdmin.login}</span>
+
+                <span className="text-[#746A65]">
+                  · Sesión segura de administrador
+                </span>
+              </div>
+            )}
+          </div>
+
+          <nav aria-label="Administración" className="flex flex-wrap gap-2">
+            <Link to="/admin" className={SECONDARY_BUTTON}>
+              Pedidos
+            </Link>
+
+            <Link to="/admin/products" className={SECONDARY_BUTTON}>
+              Productos
+            </Link>
+
+            <button
+              type="button"
+              onClick={refreshWorkspace}
+              disabled={isBusy || isLoading || isLoadingMessages}
+              className={SECONDARY_BUTTON}
+            >
+              {isLoading ? (
+                <Spinner />
+              ) : (
+                <svg
+                  aria-hidden="true"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.7"
+                  className="size-4"
+                >
+                  <path
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    d="M20 11a8 8 0 1 0-2 6M20 4v7h-7"
+                  />
+                </svg>
+              )}
+              Actualizar
+            </button>
+          </nav>
+        </header>
+
+        {/* STATISTICS */}
+
+        <section
+          aria-label="Resumen de consultas"
+          className="mt-8 grid grid-cols-2 gap-3 sm:grid-cols-3 xl:grid-cols-5"
+        >
+          {statistics.map((statistic) => (
+            <button
+              key={statistic.filter}
+              type="button"
+              aria-pressed={statusFilter === statistic.filter}
+              onClick={() => {
+                setStatusFilter(statistic.filter);
+                setPriorityFilter("all");
+              }}
+              className={`rounded-2xl border p-5 text-left transition hover:-translate-y-0.5 motion-reduce:transform-none ${
+                statistic.color
+              } ${
+                statusFilter === statistic.filter
+                  ? "border-[#9C827D] ring-2 ring-[#CDB5B1]/50"
+                  : "border-transparent"
+              }`}
+            >
+              <p className="text-sm font-medium text-[#615650]">
+                {statistic.label}
+              </p>
+
+              <p className="mt-2 text-3xl font-semibold tabular-nums">
+                {isLoading && tickets.length === 0 ? "—" : statistic.count}
+              </p>
+            </button>
+          ))}
+        </section>
+
+        {/* URGENT TICKETS */}
+
+        {counts.urgent > 0 && (
+          <div className="mt-5 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-red-200 bg-red-50 px-4 py-3">
+            <p className="text-sm text-red-800">
+              Hay {counts.urgent} consultas urgentes que necesitan atención.
+            </p>
+
+            <button
+              type="button"
+              onClick={() => {
+                setStatusFilter("all");
+                setPriorityFilter("urgent");
+                setShowMobileConversation(false);
+              }}
+              className="text-sm font-semibold text-red-800 underline underline-offset-4"
+            >
+              Ver urgentes
+            </button>
           </div>
         )}
 
-      {!isLoading &&
-        !error &&
-        filteredTickets.length > 0 && (
-          <div className="mt-6 space-y-4">
-            {filteredTickets.map(
-              (ticket) => (
-                <article
-                  key={ticket.id}
-                  className="rounded-3xl border border-slate-200 bg-white p-5 shadow-sm transition hover:border-slate-300 hover:shadow-md sm:p-6"
+        {/* WORKSPACE */}
+
+        <div className="mt-8 grid min-w-0 items-start gap-5 lg:grid-cols-[340px_minmax(0,1fr)] xl:grid-cols-[380px_minmax(0,1fr)]">
+          {/* INBOX */}
+
+          <aside
+            className={`min-w-0 overflow-hidden rounded-3xl border border-[#E5DDD8] bg-white ${
+              showMobileConversation ? "hidden lg:block" : "block"
+            }`}
+          >
+            <div className="border-b border-[#EDE5E0] p-5">
+              <div className="flex items-center justify-between gap-3">
+                <h2 className="font-serif text-2xl">Bandeja de entrada</h2>
+
+                <span className="rounded-full bg-[#FAF5F2] px-3 py-1 text-xs font-semibold tabular-nums">
+                  {filteredTickets.length}
+                </span>
+              </div>
+
+              <div className="relative mt-5">
+                <svg
+                  aria-hidden="true"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.7"
+                  className="pointer-events-none absolute left-3.5 top-3.5 size-4 text-[#9C827D]"
                 >
-                  <div className="flex flex-col gap-5 lg:flex-row lg:items-start lg:justify-between">
-                    <div className="min-w-0">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="rounded-lg bg-slate-950 px-2.5 py-1 font-mono text-xs font-bold text-white">
-                          #
-                          {
-                            ticket.ticketNumber
-                          }
-                        </span>
+                  <circle cx="11" cy="11" r="7" />
+                  <path strokeLinecap="round" d="m20 20-4-4" />
+                </svg>
 
-                        <span className="rounded-full bg-slate-100 px-3 py-1 text-xs font-semibold text-slate-700">
-                          {
-                            statusLabels[
-                              ticket
-                                .status
-                            ]
-                          }
-                        </span>
+                <label htmlFor="support-search" className="sr-only">
+                  Buscar consultas
+                </label>
 
-                        <span className="rounded-full bg-amber-50 px-3 py-1 text-xs font-semibold text-amber-800">
-                          {
-                            priorityLabels[
-                              ticket
-                                .priority
-                            ]
-                          }
-                        </span>
+                <input
+                  id="support-search"
+                  type="search"
+                  value={searchQuery}
+                  onChange={(event) => setSearchQuery(event.target.value)}
+                  placeholder="Buscar consultas..."
+                  className={`${INPUT_CLASS} pl-10`}
+                />
+              </div>
+
+              <div className="mt-3 grid grid-cols-2 gap-2">
+                <div>
+                  <label htmlFor="status-filter" className="sr-only">
+                    Filtrar por estado
+                  </label>
+
+                  <select
+                    id="status-filter"
+                    value={statusFilter}
+                    onChange={(event) =>
+                      setStatusFilter(event.target.value as StatusFilter)
+                    }
+                    className={INPUT_CLASS}
+                  >
+                    <option value="all">Todos los estados</option>
+
+                    {STATUS_OPTIONS.map(([value, label]) => (
+                      <option key={value} value={value}>
+                        {label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label htmlFor="priority-filter" className="sr-only">
+                    Filtrar por prioridad
+                  </label>
+
+                  <select
+                    id="priority-filter"
+                    value={priorityFilter}
+                    onChange={(event) =>
+                      setPriorityFilter(event.target.value as PriorityFilter)
+                    }
+                    className={INPUT_CLASS}
+                  >
+                    <option value="all">Prioridad</option>
+
+                    {PRIORITY_OPTIONS.map(([value, label]) => (
+                      <option key={value} value={value}>
+                        {label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+            </div>
+
+            {/* INBOX ERROR */}
+
+            {error && (
+              <div
+                role="alert"
+                className="m-4 rounded-xl border border-red-200 bg-red-50 p-4"
+              >
+                <p className="text-sm text-red-800">{error}</p>
+
+                <button
+                  type="button"
+                  onClick={refreshTickets}
+                  disabled={isLoading || isBusy}
+                  className="mt-3 text-sm font-semibold text-red-800 underline"
+                >
+                  Volver a intentar
+                </button>
+              </div>
+            )}
+
+            {/* INBOX LOADING */}
+
+            {isLoading && tickets.length === 0 && (
+              <div
+                role="status"
+                aria-label="Cargando consultas"
+                className="space-y-3 p-4"
+              >
+                {Array.from({ length: 5 }).map((_, index) => (
+                  <div
+                    key={index}
+                    className="h-28 animate-pulse rounded-2xl bg-[#FAF5F2]"
+                  />
+                ))}
+              </div>
+            )}
+
+            {/* EMPTY INBOX */}
+
+            {!isLoading && !error && filteredTickets.length === 0 && (
+              <div className="px-6 py-14 text-center">
+                <p className="font-serif text-xl">No hay consultas</p>
+
+                <p className="mt-2 text-sm leading-6 text-[#746A65]">
+                  {tickets.length === 0
+                    ? "Las nuevas consultas aparecerán aquí."
+                    : "No hay resultados para los filtros seleccionados."}
+                </p>
+
+                {tickets.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSearchQuery("");
+                      setStatusFilter("all");
+                      setPriorityFilter("all");
+                    }}
+                    className={`${SECONDARY_BUTTON} mt-5`}
+                  >
+                    Limpiar filtros
+                  </button>
+                )}
+              </div>
+            )}
+
+            {/* TICKET LIST */}
+
+            <div className="max-h-[720px] overflow-y-auto p-2">
+              {filteredTickets.map((ticket) => {
+                const isSelected = selectedTicketId === ticket.id;
+
+                return (
+                  <button
+                    key={ticket.id}
+                    type="button"
+                    aria-pressed={isSelected}
+                    disabled={isBusy}
+                    onClick={() => selectTicket(ticket)}
+                    className={`mb-1 w-full rounded-2xl border p-4 text-left transition disabled:opacity-60 ${
+                      isSelected
+                        ? "border-[#CDB5B1] bg-[#FAF5F2]"
+                        : "border-transparent hover:bg-[#FAF5F2]"
+                    }`}
+                  >
+                    <div className="flex items-start gap-3">
+                      <div className="flex size-10 shrink-0 items-center justify-center rounded-full bg-[#EED4BB] text-sm font-semibold text-[#765238]">
+                        {getInitials(ticket.customerName)}
                       </div>
 
-                      <h2 className="mt-3 text-lg font-bold text-slate-950">
-                        {ticket.subject}
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center justify-between gap-2">
+                          <p className="truncate text-sm font-semibold">
+                            {ticket.customerName}
+                          </p>
+
+                          <span className="shrink-0 text-xs text-[#746A65]">
+                            #{ticket.ticketNumber}
+                          </span>
+                        </div>
+
+                        <p className="mt-1 truncate text-sm">
+                          {ticket.subject}
+                        </p>
+
+                        <p className="mt-1 truncate text-xs text-[#746A65]">
+                          {ticket.customerEmail}
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="mt-3 flex flex-wrap gap-1.5">
+                      <StatusBadge status={ticket.status} />
+
+                      <PriorityBadge priority={ticket.priority} />
+                    </div>
+
+                    <p className="mt-3 text-xs text-[#746A65]">
+                      {formatDate(ticket.updatedAt)}
+                    </p>
+                  </button>
+                );
+              })}
+            </div>
+          </aside>
+
+          {/* CONVERSATION PANEL */}
+
+          <section
+            aria-label="Conversación de soporte"
+            className={`min-w-0 overflow-hidden rounded-3xl border border-[#E5DDD8] bg-white ${
+              showMobileConversation ? "block" : "hidden lg:block"
+            }`}
+          >
+            {!selectedTicket || !draft ? (
+              <EmptyConversation />
+            ) : (
+              <>
+                {/* CONVERSATION HEADER */}
+
+                <header className="border-b border-[#EDE5E0] p-5 sm:p-7">
+                  <button
+                    type="button"
+                    disabled={isBusy}
+                    onClick={() => setShowMobileConversation(false)}
+                    className={`${SECONDARY_BUTTON} mb-5 lg:hidden`}
+                  >
+                    ← Bandeja de entrada
+                  </button>
+
+                  <div className="flex flex-wrap items-start justify-between gap-4">
+                    <div className="min-w-0">
+                      <p className="text-xs font-semibold uppercase tracking-[0.18em] text-[#746A65]">
+                        Consulta #{selectedTicket.ticketNumber}
+                      </p>
+
+                      <h2 className="mt-2 break-words font-serif text-3xl">
+                        {selectedTicket.subject}
                       </h2>
 
-                      <p className="mt-2 text-sm text-slate-600">
-                        {
-                          ticket.customerName
-                        }{" "}
-                        ·{" "}
-                        {
-                          ticket.customerEmail
-                        }
-                      </p>
+                      <div className="mt-4 flex flex-wrap gap-2">
+                        <StatusBadge status={selectedTicket.status} />
 
-                      {ticket.orderId && (
-                        <p className="mt-2 break-all font-mono text-xs text-slate-400">
-                          Order:{" "}
-                          {
-                            ticket.orderId
-                          }
-                        </p>
-                      )}
-
-                      <p className="mt-3 text-xs text-slate-400">
-                        Uppdaterad{" "}
-                        {formatDate(
-                          ticket.updatedAt,
-                        )}
-                      </p>
+                        <PriorityBadge priority={selectedTicket.priority} />
+                      </div>
                     </div>
 
                     <button
                       type="button"
-                      onClick={() =>
-                        void loadTicket(
-                          ticket,
-                        )
-                      }
-                      className="shrink-0 rounded-xl bg-slate-950 px-5 py-3 text-sm font-semibold text-white transition-[background-color,transform] hover:bg-slate-800 active:scale-[0.98]"
+                      onClick={refreshConversation}
+                      disabled={isBusy || isLoadingMessages}
+                      className={SECONDARY_BUTTON}
                     >
-                      Öppna ärende
+                      {isLoadingMessages && <Spinner />}
+                      Actualizar mensajes
                     </button>
                   </div>
-                </article>
-              ),
-            )}
-          </div>
-        )}
 
-      {selectedTicket && draft && (
-        <div className="fixed inset-0 z-110 flex items-end justify-center bg-slate-950/50 p-0 backdrop-blur-sm sm:items-center sm:p-6">
-          <section className="max-h-[95vh] w-full max-w-4xl overflow-y-auto rounded-t-3xl bg-white shadow-2xl sm:rounded-3xl">
-            <header className="sticky top-0 z-10 border-b border-slate-200 bg-white/95 p-5 backdrop-blur sm:p-6">
-              <div className="flex items-start justify-between gap-5">
-                <div>
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="rounded-lg bg-slate-950 px-2.5 py-1 font-mono text-xs font-bold text-white">
-                      #
-                      {
-                        selectedTicket.ticketNumber
-                      }
-                    </span>
+                  {/* CUSTOMER DETAILS */}
 
-                    <span className="text-sm font-semibold text-slate-500">
-                      Supportärende
+                  <div className="mt-6 flex items-start gap-3 rounded-2xl bg-[#FAF5F2] p-4">
+                    <div className="flex size-12 shrink-0 items-center justify-center rounded-full bg-[#CDB5B1] font-semibold">
+                      {getInitials(selectedTicket.customerName)}
+                    </div>
+
+                    <div className="min-w-0">
+                      <p className="font-semibold">
+                        {selectedTicket.customerName}
+                      </p>
+
+                      <p className="mt-1 break-all text-sm text-[#746A65]">
+                        {selectedTicket.customerEmail}
+                      </p>
+
+                      {selectedTicket.orderId && (
+                        <p className="mt-2 break-all text-xs text-[#746A65]">
+                          Pedido: {selectedTicket.orderId}
+                        </p>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* TICKET MANAGEMENT */}
+
+                  <div className="mt-5 grid gap-3 sm:grid-cols-2 xl:grid-cols-[1fr_1fr_auto] xl:items-end">
+                    <div>
+                      <label
+                        htmlFor="ticket-status"
+                        className="mb-2 block text-xs font-semibold text-[#746A65]"
+                      >
+                        Estado
+                      </label>
+
+                      <select
+                        id="ticket-status"
+                        value={draft.status}
+                        disabled={isBusy}
+                        onChange={(event) =>
+                          setDraft({
+                            ...draft,
+                            status: event.target.value as SupportTicketStatus,
+                          })
+                        }
+                        className={INPUT_CLASS}
+                      >
+                        {STATUS_OPTIONS.map(([value, label]) => (
+                          <option key={value} value={value}>
+                            {label}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
+                    <div>
+                      <label
+                        htmlFor="ticket-priority"
+                        className="mb-2 block text-xs font-semibold text-[#746A65]"
+                      >
+                        Prioridad
+                      </label>
+
+                      <select
+                        id="ticket-priority"
+                        value={draft.priority}
+                        disabled={isBusy}
+                        onChange={(event) =>
+                          setDraft({
+                            ...draft,
+                            priority: event.target
+                              .value as SupportTicketPriority,
+                          })
+                        }
+                        className={INPUT_CLASS}
+                      >
+                        {PRIORITY_OPTIONS.map(([value, label]) => (
+                          <option key={value} value={value}>
+                            {label}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
+                    <button
+                      type="button"
+                      disabled={isBusy || isLoading || !hasUnsavedChanges}
+                      onClick={() => void handleSaveTicket()}
+                      className={SECONDARY_BUTTON}
+                    >
+                      {activeOperation === "save" && <Spinner />}
+                      Guardar cambios
+                    </button>
+                  </div>
+                </header>
+
+                {/* CONVERSATION MESSAGES */}
+
+                <div className="bg-[#FCFAF8]">
+                  <div className="flex items-center justify-between border-b border-[#EDE5E0] px-5 py-4 sm:px-7">
+                    <h3 className="text-sm font-semibold">Conversación</h3>
+
+                    <span className="text-xs text-[#746A65]">
+                      {messages.length} mensajes
                     </span>
                   </div>
 
-                  <h2 className="mt-3 text-2xl font-bold text-slate-950">
-                    {
-                      selectedTicket.subject
-                    }
-                  </h2>
-
-                  <p className="mt-2 text-sm text-slate-500">
-                    {
-                      selectedTicket.customerName
-                    }{" "}
-                    ·{" "}
-                    {
-                      selectedTicket.customerEmail
-                    }
-                  </p>
-                </div>
-
-                <button
-                  type="button"
-                  onClick={closeTicket}
-                  aria-label="Stäng ärende"
-                  className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl text-2xl text-slate-400 transition hover:bg-slate-100 hover:text-slate-950"
-                >
-                  ×
-                </button>
-              </div>
-            </header>
-
-            <div className="p-5 sm:p-6">
-              <div className="grid gap-4 rounded-2xl border border-slate-200 bg-slate-50 p-4 sm:grid-cols-2">
-                <div>
-                  <label
-                    htmlFor="support-status"
-                    className="mb-2 block text-sm font-semibold text-slate-700"
+                  <div
+                    aria-busy={isLoadingMessages}
+                    className="min-h-72 max-h-[560px] space-y-5 overflow-y-auto p-4 sm:p-7"
                   >
-                    Status
-                  </label>
+                    {conversationError && (
+                      <div
+                        role="alert"
+                        className="rounded-xl border border-red-200 bg-red-50 p-4 text-sm text-red-800"
+                      >
+                        <p>{conversationError}</p>
 
-                  <select
-                    id="support-status"
-                    value={
-                      draft.status
-                    }
-                    disabled={isSaving}
-                    onChange={
-                      handleStatusChange
-                    }
-                    className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2.5 text-sm outline-none focus:border-slate-950 focus:ring-2 focus:ring-slate-950/10"
-                  >
-                    {statusOptions.map(
-                      (option) => (
-                        <option
-                          key={
-                            option.value
-                          }
-                          value={
-                            option.value
-                          }
+                        <button
+                          type="button"
+                          onClick={refreshConversation}
+                          disabled={isLoadingMessages}
+                          className="mt-3 font-semibold underline"
                         >
-                          {
-                            option.label
-                          }
-                        </option>
-                      ),
+                          Volver a intentar
+                        </button>
+                      </div>
                     )}
-                  </select>
-                </div>
 
-                <div>
-                  <label
-                    htmlFor="support-priority"
-                    className="mb-2 block text-sm font-semibold text-slate-700"
-                  >
-                    Prioritet
-                  </label>
+                    {isLoadingMessages && messages.length === 0 && (
+                      <div
+                        role="status"
+                        aria-label="Cargando mensajes"
+                        className="space-y-4"
+                      >
+                        <div className="h-24 w-3/4 animate-pulse rounded-2xl bg-[#EDE5E0]" />
 
-                  <select
-                    id="support-priority"
-                    value={
-                      draft.priority
-                    }
-                    disabled={isSaving}
-                    onChange={
-                      handlePriorityChange
-                    }
-                    className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2.5 text-sm outline-none focus:border-slate-950 focus:ring-2 focus:ring-slate-950/10"
-                  >
-                    {priorityOptions.map(
-                      (option) => (
-                        <option
-                          key={
-                            option.value
-                          }
-                          value={
-                            option.value
-                          }
-                        >
-                          {
-                            option.label
-                          }
-                        </option>
-                      ),
+                        <div className="ml-auto h-28 w-3/4 animate-pulse rounded-2xl bg-[#E7EDE5]" />
+                      </div>
                     )}
-                  </select>
-                </div>
 
-                {selectedTicket.orderId && (
-                  <div className="sm:col-span-2">
-                    <p className="text-xs font-bold uppercase tracking-wide text-slate-500">
-                      Relaterad order
-                    </p>
+                    {!isLoadingMessages &&
+                      !conversationError &&
+                      messages.length === 0 && (
+                        <div className="py-12 text-center">
+                          <p className="text-sm text-[#746A65]">
+                            Todavía no hay mensajes en esta conversación.
+                          </p>
+                        </div>
+                      )}
 
-                    <p className="mt-1 break-all font-mono text-sm text-slate-700">
-                      {
-                        selectedTicket.orderId
-                      }
-                    </p>
-                  </div>
-                )}
+                    {messages.map((message) => {
+                      const isAdmin = message.senderType === "admin";
 
-                <div className="sm:col-span-2 flex justify-end">
-                  <button
-                    type="button"
-                    disabled={isSaving}
-                    onClick={() =>
-                      void handleSaveTicket()
-                    }
-                    className="rounded-xl border border-slate-300 bg-white px-4 py-2.5 text-sm font-semibold text-slate-700 transition hover:bg-slate-100 disabled:opacity-50"
-                  >
-                    {isSaving
-                      ? "Sparar..."
-                      : "Spara status"}
-                  </button>
-                </div>
-              </div>
+                      const isSystem = message.senderType === "system";
 
-              <section className="mt-8">
-                <div className="flex items-center justify-between">
-                  <h3 className="text-xl font-bold text-slate-950">
-                    Konversation
-                  </h3>
+                      const isRetrying = retryingMessageId === message.id;
 
-                  {!isLoadingMessages && (
-                    <span className="text-sm text-slate-400">
-                      {
-                        messages.length
-                      }{" "}
-                      meddelanden
-                    </span>
-                  )}
-                </div>
+                      const retryAvailable = canRetryMessage(
+                        message,
+                        githubAdmin?.id,
+                      );
 
-                {isLoadingMessages ? (
-                  <div className="mt-5 space-y-3">
-                    {Array.from({
-                      length: 3,
-                    }).map(
-                      (_, index) => (
-                        <div
-                          key={index}
-                          className="h-24 animate-pulse rounded-2xl bg-slate-100"
-                        />
-                      ),
-                    )}
-                  </div>
-                ) : (
-                  <div className="mt-5 space-y-4">
-                    {messages.map(
-                      (message) => {
-                        const isAdmin =
-                          message.senderType ===
-                          "admin";
-
+                      if (isSystem) {
                         return (
                           <div
-                            key={
-                              message.id
-                            }
-                            className={`flex ${
-                              isAdmin
-                                ? "justify-end"
-                                : "justify-start"
-                            }`}
+                            key={message.id}
+                            className="mx-auto max-w-lg rounded-xl bg-[#EDE5E0] px-4 py-3 text-center"
                           >
-                            <article
-                              className={`max-w-[85%] rounded-2xl px-4 py-3 ${
-                                isAdmin
-                                  ? "bg-slate-950 text-white"
-                                  : "border border-slate-200 bg-slate-50 text-slate-950"
-                              }`}
-                            >
-                              <p
-                                className={`text-xs font-bold uppercase tracking-wide ${
-                                  isAdmin
-                                    ? "text-slate-300"
-                                    : "text-slate-500"
-                                }`}
-                              >
-                                {isAdmin
-                                  ? "Admin"
-                                  : "Kund"}
-                              </p>
+                            <p className="whitespace-pre-wrap break-words text-xs text-[#746A65]">
+                              {message.message}
+                            </p>
 
-                              <p className="mt-2 whitespace-pre-wrap text-sm leading-6">
-                                {
-                                  message.message
-                                }
-                              </p>
-
-                              <p
-                                className={`mt-2 text-xs ${
-                                  isAdmin
-                                    ? "text-slate-400"
-                                    : "text-slate-400"
-                                }`}
-                              >
-                                {formatDate(
-                                  message.createdAt,
-                                )}
-                              </p>
-                            </article>
+                            <p className="mt-2 text-[11px] text-[#746A65]">
+                              {formatDate(message.createdAt)}
+                            </p>
                           </div>
                         );
-                      },
-                    )}
+                      }
+
+                      return (
+                        <div
+                          key={message.id}
+                          className={`flex ${
+                            isAdmin ? "justify-end" : "justify-start"
+                          }`}
+                        >
+                          <article
+                            className={`min-w-0 max-w-[94%] rounded-2xl border px-4 py-4 sm:max-w-[82%] sm:px-5 ${
+                              isAdmin
+                                ? "rounded-br-sm border-[#D5DFD3] bg-[#E7EDE5]"
+                                : "rounded-bl-sm border-[#E5DDD8] bg-white"
+                            }`}
+                          >
+                            <p className="text-xs font-semibold text-[#746A65]">
+                              {isAdmin
+                                ? "SururHome"
+                                : selectedTicket.customerName}
+                            </p>
+
+                            <p
+                              dir="auto"
+                              className="mt-2 whitespace-pre-wrap break-words text-sm leading-7 [overflow-wrap:anywhere]"
+                            >
+                              {message.message}
+                            </p>
+
+                            <div className="mt-3 flex flex-wrap items-center justify-between gap-3">
+                              <span className="text-[11px] text-[#746A65]">
+                                {formatDate(message.createdAt)}
+                              </span>
+
+                              <DeliveryIndicator message={message} />
+                            </div>
+
+                            {retryAvailable && (
+                              <div className="mt-3 border-t border-[#C7D0C5] pt-3">
+                                <button
+                                  type="button"
+                                  disabled={
+                                    isBusy ||
+                                    isLoadingMessages ||
+                                    selectedTicket.status === "closed"
+                                  }
+                                  onClick={() => void handleRetryReply(message)}
+                                  className="inline-flex min-h-10 items-center gap-2 rounded-lg border border-[#C7D0C5] bg-white px-3 py-2 text-xs font-semibold text-[#3A3531] transition hover:bg-[#FAF5F2] disabled:opacity-40"
+                                >
+                                  {isRetrying && <Spinner />}
+
+                                  {isRetrying
+                                    ? "Reintentando..."
+                                    : "Reintentar envío"}
+                                </button>
+
+                                <p className="mt-2 text-[11px] leading-5 text-[#746A65]">
+                                  Se reutilizará la respuesta original sin crear
+                                  otro mensaje.
+                                </p>
+                              </div>
+                            )}
+
+                            {isAdmin &&
+                              !retryAvailable &&
+                              (message.emailDeliveryStatus === "failed" ||
+                                message.emailDeliveryStatus === "pending") && (
+                                <p className="mt-3 text-xs leading-5 text-[#746A65]">
+                                  Comprueba el estado del correo antes de crear
+                                  otra respuesta.
+                                </p>
+                              )}
+                          </article>
+                        </div>
+                      );
+                    })}
+
+                    <div ref={conversationEndRef} />
                   </div>
-                )}
-              </section>
-
-              <section className="mt-8 border-t border-slate-200 pt-6">
-                <div className="flex items-center justify-between gap-4">
-                  <label
-                    htmlFor="admin-support-reply"
-                    className="font-bold text-slate-950"
-                  >
-                    Svara kunden
-                  </label>
-
-                  <span className="text-xs text-slate-400">
-                    {reply.length}
-                    /5000
-                  </span>
                 </div>
 
-                <textarea
-                  id="admin-support-reply"
-                  rows={6}
-                  maxLength={5000}
-                  value={reply}
-                  disabled={
-                    isSendingReply
-                  }
-                  onChange={(event) =>
-                    setReply(
-                      event.target.value,
-                    )
-                  }
-                  placeholder="Skriv ditt svar..."
-                  className="mt-3 w-full resize-y rounded-2xl border border-slate-300 bg-white px-4 py-3 outline-none transition focus:border-slate-950 focus:ring-2 focus:ring-slate-950/10 disabled:bg-slate-100"
-                />
+                {/* REPLY COMPOSER */}
 
-                <div className="mt-4 flex justify-end">
-                  <button
-                    type="button"
-                    disabled={
-                      isSendingReply ||
-                      !reply.trim()
-                    }
-                    onClick={() =>
-                      void handleSendReply()
-                    }
-                    className="rounded-xl bg-slate-950 px-6 py-3 text-sm font-semibold text-white shadow-sm transition-[background-color,transform] hover:bg-slate-800 active:scale-[0.98] disabled:cursor-not-allowed disabled:bg-slate-400"
-                  >
-                    {isSendingReply
-                      ? "Skickar..."
-                      : "Skicka svar"}
-                  </button>
-                </div>
-              </section>
+                <form
+                  onSubmit={(event) => void handleSendReply(event)}
+                  className="border-t border-[#EDE5E0] p-5 sm:p-7"
+                >
+                  {selectedTicket.status === "closed" ? (
+                    <div className="rounded-xl bg-[#FAF5F2] p-4">
+                      <p className="text-sm font-semibold">
+                        Esta consulta está cerrada.
+                      </p>
 
-              <div className="mt-8 grid gap-3 border-t border-slate-200 pt-5 text-sm sm:grid-cols-3">
-                <div>
-                  <p className="text-xs font-semibold uppercase text-slate-500">
-                    Skapad
-                  </p>
+                      <p className="mt-1 text-sm leading-6 text-[#746A65]">
+                        Cambia su estado y guarda los cambios para poder
+                        responder.
+                      </p>
+                    </div>
+                  ) : (
+                    <>
+                      <div className="flex items-center justify-between gap-3">
+                        <label
+                          htmlFor="support-reply"
+                          className="text-sm font-semibold"
+                        >
+                          Escribe tu respuesta
+                        </label>
 
-                  <p className="mt-1 text-slate-700">
-                    {formatDate(
-                      selectedTicket.createdAt,
-                    )}
-                  </p>
-                </div>
+                        <span className="text-xs tabular-nums text-[#746A65]">
+                          {reply.length}/5000
+                        </span>
+                      </div>
 
-                <div>
-                  <p className="text-xs font-semibold uppercase text-slate-500">
-                    Löst
-                  </p>
+                      <textarea
+                        ref={replyInputRef}
+                        id="support-reply"
+                        dir="auto"
+                        rows={5}
+                        maxLength={5000}
+                        value={reply}
+                        disabled={isBusy}
+                        onChange={(event) => setReply(event.target.value)}
+                        placeholder="Hola, gracias por contactar con SururHome..."
+                        className={`${INPUT_CLASS} mt-3 min-h-32 resize-y leading-7`}
+                      />
 
-                  <p className="mt-1 text-slate-700">
-                    {formatDate(
-                      selectedTicket.resolvedAt,
-                    )}
-                  </p>
-                </div>
+                      <div className="mt-4 flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
+                        <p className="max-w-sm text-xs leading-5 text-[#746A65]">
+                          La respuesta se guardará en la conversación y se
+                          enviará al correo del cliente.
+                        </p>
 
-                <div>
-                  <p className="text-xs font-semibold uppercase text-slate-500">
-                    Stängt
-                  </p>
+                        <button
+                          type="submit"
+                          disabled={
+                            isBusy ||
+                            isLoadingMessages ||
+                            Boolean(conversationError) ||
+                            !reply.trim()
+                          }
+                          className={PRIMARY_BUTTON}
+                        >
+                          {activeOperation === "send" ? (
+                            <Spinner />
+                          ) : (
+                            <svg
+                              aria-hidden="true"
+                              viewBox="0 0 24 24"
+                              fill="none"
+                              stroke="currentColor"
+                              strokeWidth="1.7"
+                              className="size-4"
+                            >
+                              <path
+                                strokeLinecap="round"
+                                strokeLinejoin="round"
+                                d="m22 2-7 20-4-9-9-4 20-7ZM22 2 11 13"
+                              />
+                            </svg>
+                          )}
 
-                  <p className="mt-1 text-slate-700">
-                    {formatDate(
-                      selectedTicket.closedAt,
-                    )}
-                  </p>
-                </div>
-              </div>
-            </div>
+                          {activeOperation === "send"
+                            ? "Enviando..."
+                            : "Enviar respuesta"}
+                        </button>
+                      </div>
+                    </>
+                  )}
+                </form>
+
+                {/* TICKET TIMESTAMPS */}
+
+                <footer className="grid gap-4 border-t border-[#EDE5E0] bg-[#FCFAF8] p-5 sm:grid-cols-3 sm:p-7">
+                  <div>
+                    <p className="text-xs font-semibold uppercase tracking-wide text-[#746A65]">
+                      Creada
+                    </p>
+
+                    <p className="mt-2 text-sm">
+                      {formatDate(selectedTicket.createdAt)}
+                    </p>
+                  </div>
+
+                  <div>
+                    <p className="text-xs font-semibold uppercase tracking-wide text-[#746A65]">
+                      Resuelta
+                    </p>
+
+                    <p className="mt-2 text-sm">
+                      {formatDate(selectedTicket.resolvedAt)}
+                    </p>
+                  </div>
+
+                  <div>
+                    <p className="text-xs font-semibold uppercase tracking-wide text-[#746A65]">
+                      Cerrada
+                    </p>
+
+                    <p className="mt-2 text-sm">
+                      {formatDate(selectedTicket.closedAt)}
+                    </p>
+                  </div>
+                </footer>
+              </>
+            )}
           </section>
         </div>
-      )}
+
+        <footer className="mt-8 flex flex-wrap items-center justify-between gap-3 text-xs text-[#746A65]">
+          <span>SururHome · Atención al cliente</span>
+
+          <span>Acceso seguro mediante GitHub</span>
+        </footer>
+      </div>
     </main>
   );
 }

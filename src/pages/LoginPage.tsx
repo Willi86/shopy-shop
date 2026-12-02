@@ -1,293 +1,356 @@
-import { useState, type FormEvent } from "react";
-import { Navigate, useLocation, useNavigate } from "react-router";
+import { useState } from "react";
+import { Link, Navigate } from "react-router";
 
 import { useAuth } from "../features/auth/useAuth";
-import { supabase } from "../lib/supabase";
 
-type LocationState = {
-  from?: string;
-};
+// ============================================================
+// CONFIGURATION
+// ============================================================
 
-const API_BASE_URL = import.meta.env.DEV
-  ? (import.meta.env.VITE_API_URL ?? "http://localhost:3001").replace(/\/$/, "")
-  : "";
+const API_BASE_URL = (
+  import.meta.env.VITE_API_BASE_URL ||
+  import.meta.env.VITE_API_URL ||
+  (import.meta.env.DEV ? "http://localhost:3001" : "")
+).replace(/\/+$/, "");
+
+const CURRENT_YEAR = new Date().getFullYear();
+
+type LoginProvider = "google" | "github";
+
+// ============================================================
+// ICONS
+// ============================================================
+
+function GoogleIcon() {
+  return (
+    <svg
+      aria-hidden="true"
+      width="22"
+      height="22"
+      viewBox="0 0 48 48"
+      xmlns="http://www.w3.org/2000/svg"
+    >
+      <path
+        fill="#EA4335"
+        d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z"
+      />
+
+      <path
+        fill="#4285F4"
+        d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.27 5.48-4.8 7.18l7.73 6C44.38 38.03 46.98 31.88 46.98 24.55z"
+      />
+
+      <path
+        fill="#FBBC05"
+        d="M10.53 28.59A14.4 14.4 0 0 1 9.75 24c0-1.59.27-3.13.76-4.59l-7.98-6.2A23.86 23.86 0 0 0 0 24c0 3.87.93 7.52 2.56 10.78l7.97-6.19z"
+      />
+
+      <path
+        fill="#34A853"
+        d="M24 48c6.48 0 11.93-2.13 15.91-5.8l-7.73-6c-2.15 1.45-4.92 2.3-8.18 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z"
+      />
+    </svg>
+  );
+}
+
+function GithubIcon() {
+  return (
+    <svg
+      aria-hidden="true"
+      width="22"
+      height="22"
+      viewBox="0 0 24 24"
+      fill="currentColor"
+    >
+      <path d="M12 2C6.477 2 2 6.477 2 12c0 4.418 2.865 8.167 6.839 9.49.5.092.682-.217.682-.482 0-.237-.009-.866-.013-1.7-2.782.604-3.369-1.341-3.369-1.341-.455-1.157-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.004.071 1.532 1.03 1.532 1.03.892 1.529 2.341 1.087 2.91.831.091-.646.349-1.087.635-1.338-2.22-.252-4.555-1.11-4.555-4.943 0-1.091.39-1.984 1.029-2.683-.103-.253-.446-1.27.098-2.646 0 0 .84-.269 2.75 1.025A9.564 9.564 0 0 1 12 6.844a9.58 9.58 0 0 1 2.504.337c1.909-1.294 2.748-1.025 2.748-1.025.546 1.376.202 2.393.1 2.646.64.699 1.028 1.592 1.028 2.683 0 3.842-2.339 4.687-4.566 4.935.359.309.678.919.678 1.852 0 1.336-.012 2.415-.012 2.744 0 .267.18.578.688.48A10.002 10.002 0 0 0 22 12c0-5.523-4.477-10-10-10Z" />
+    </svg>
+  );
+}
+
+function LoadingSpinner() {
+  return (
+    <svg
+      aria-hidden="true"
+      className="h-5 w-5 animate-spin motion-reduce:animate-none"
+      viewBox="0 0 24 24"
+      fill="none"
+    >
+      <circle
+        cx="12"
+        cy="12"
+        r="9"
+        className="stroke-current opacity-25"
+        strokeWidth="3"
+      />
+
+      <path
+        d="M21 12a9 9 0 0 1-9 9"
+        className="stroke-current"
+        strokeWidth="3"
+        strokeLinecap="round"
+      />
+    </svg>
+  );
+}
+
+function LockIcon() {
+  return (
+    <svg
+      aria-hidden="true"
+      width="18"
+      height="18"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.5"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    >
+      <rect x="5" y="10" width="14" height="11" rx="2" />
+
+      <path d="M8 10V7a4 4 0 0 1 8 0v3" />
+
+      <path d="M12 14v3" />
+    </svg>
+  );
+}
+
+// ============================================================
+// LOGIN PAGE
+// ============================================================
 
 function LoginPage() {
-  const navigate = useNavigate();
-  const location = useLocation();
+  const { isAdmin, isLoading } = useAuth();
 
-  const { user, role, isLoading } = useAuth();
+  const [pendingProvider, setPendingProvider] = useState<LoginProvider | null>(
+    null,
+  );
 
-  const [email, setEmail] = useState("");
-  const [password, setPassword] = useState("");
-  const [isSubmitting, setIsSubmitting] = useState(false);
-  const [isGithubLoading, setIsGithubLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const locationState = location.state as LocationState | null;
+  const isRedirecting = pendingProvider !== null;
 
-  function handleGoogleLogin() {
-    // Customer authentication is handled by the Express backend.
-    // The backend redirects to Google and establishes the session.
-    window.location.assign(`${API_BASE_URL}/api/auth/google`);
-  }
+  // ==========================================================
+  // AUTHENTICATION
+  // ==========================================================
 
-  function handleGithubLogin() {
+  function handleLogin(provider: LoginProvider) {
+    if (isRedirecting || isLoading) {
+      return;
+    }
+
     setError(null);
-    setIsGithubLoading(true);
-
-    // GitHub admin authentication is handled entirely by the Express backend.
-    // The backend starts the OAuth flow, validates GitHub, checks the admin
-    // allowlist, creates the admin session and redirects back to the frontend.
-    window.location.assign(`${API_BASE_URL}/api/auth/github`);
-  }
-
-  async function handleSubmit(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
+    setPendingProvider(provider);
 
     try {
-      setIsSubmitting(true);
-      setError(null);
+      // OAuth authentication and session creation
+      // are handled entirely by the backend.
 
-      const { data, error: loginError } =
-        await supabase.auth.signInWithPassword({
-          email: email.trim(),
-          password,
-        });
+      window.location.assign(`${API_BASE_URL}/api/auth/${provider}`);
+    } catch {
+      setPendingProvider(null);
 
-      if (loginError) {
-        throw loginError;
-      }
-
-      if (!data.user) {
-        throw new Error("Inloggningen kunde inte slutföras.");
-      }
-
-      navigate(locationState?.from ?? "/admin", {
-        replace: true,
-      });
-    } catch (error) {
-      setError(error instanceof Error ? error.message : "Kunde inte logga in.");
-    } finally {
-      setIsSubmitting(false);
+      setError("No se ha podido iniciar sesión. Inténtalo de nuevo.");
     }
   }
 
-  if (!isLoading && user && role === "admin") {
+  // ==========================================================
+  // EXISTING ADMINISTRATOR SESSION
+  // ==========================================================
+
+  /*
+   * GitHub administrator authentication is independent
+   * from Supabase customer and anonymous cart sessions.
+   *
+   * The verified administrator identity is sufficient
+   * to redirect an authenticated administrator.
+   */
+
+  if (!isLoading && isAdmin) {
     return <Navigate to="/admin" replace />;
   }
 
+  // ==========================================================
+  // RENDER
+  // ==========================================================
+
   return (
-    <main className="mx-auto flex min-h-[calc(100vh-73px)] max-w-7xl items-center justify-center px-4 py-12 sm:px-6 sm:py-16">
-      <div className="w-full max-w-md">
-        <div className="rounded-3xl border border-slate-200 bg-white p-6 shadow-sm sm:p-10">
-          <p className="text-sm font-bold uppercase tracking-[0.2em] text-slate-500">
-            Priamos 3D Lab
-          </p>
+    <main className="relative flex min-h-[calc(100dvh-73px)] items-center justify-center overflow-hidden bg-[#FAF5F2] px-4 py-12 text-[#3A3531] sm:px-6 sm:py-20">
+      {/* Decorative background */}
 
-          <h1 className="mt-3 text-3xl font-bold tracking-tight text-slate-950">
-            Logga in
-          </h1>
+      <div
+        aria-hidden="true"
+        className="pointer-events-none absolute -left-32 -top-32 h-96 w-96 rounded-full bg-[#F2D3C9]/40 blur-3xl"
+      />
 
-          <p className="mt-3 text-sm leading-6 text-slate-600">
-            Logga in för att se dina beställningar och hantera ditt konto.
-          </p>
+      <div
+        aria-hidden="true"
+        className="pointer-events-none absolute -bottom-40 -right-32 h-105 w-105 rounded-full bg-[#C7D0C5]/40 blur-3xl"
+      />
 
-          {/* Customer login */}
-          <section aria-labelledby="customer-login-heading" className="mt-8">
-            <h2
-              id="customer-login-heading"
-              className="text-base font-semibold text-slate-900"
+      <div className="relative z-10 w-full max-w-115">
+        {/* Brand */}
+
+        <div className="mb-9 text-center">
+          <Link
+            to="/"
+            aria-label="SururHome, inicio"
+            className="inline-flex flex-col items-center rounded-xl focus-visible:outline-2 focus-visible:outline-offset-8 focus-visible:outline-[#89776D]"
+          >
+            <span
+              lang="ar"
+              dir="rtl"
+              className="font-serif text-5xl leading-tight text-[#3A3531]"
             >
-              Kundinloggning
-            </h2>
-
-            <p className="mt-2 text-sm leading-6 text-slate-600">
-              Använd ditt Google-konto för att komma åt Mina sidor.
-            </p>
-
-            <button
-              type="button"
-              onClick={handleGoogleLogin}
-              className="mt-5 flex min-h-12 w-full items-center justify-center gap-3 rounded-xl border border-slate-300 bg-white px-5 py-3 font-semibold text-slate-800 shadow-sm transition hover:border-slate-400 hover:bg-slate-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-slate-900"
-            >
-              <svg
-                aria-hidden="true"
-                width="22"
-                height="22"
-                viewBox="0 0 48 48"
-                xmlns="http://www.w3.org/2000/svg"
-              >
-                <path
-                  fill="#EA4335"
-                  d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z"
-                />
-                <path
-                  fill="#4285F4"
-                  d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.27 5.48-4.8 7.18l7.73 6C44.38 38.03 46.98 31.88 46.98 24.55z"
-                />
-                <path
-                  fill="#FBBC05"
-                  d="M10.53 28.59A14.4 14.4 0 0 1 9.75 24c0-1.59.27-3.13.76-4.59l-7.98-6.2A23.86 23.86 0 0 0 0 24c0 3.87.93 7.52 2.56 10.78l7.97-6.19z"
-                />
-                <path
-                  fill="#34A853"
-                  d="M24 48c6.48 0 11.93-2.13 15.91-5.8l-7.73-6c-2.15 1.45-4.92 2.3-8.18 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z"
-                />
-              </svg>
-              Fortsätt med Google
-            </button>
-          </section>
-
-          {/* Divider */}
-          <div className="my-8 flex items-center gap-4">
-            <div className="h-px flex-1 bg-slate-200" />
-
-            <span className="text-xs font-medium uppercase tracking-wider text-slate-400">
-              Administration
+              سرور
             </span>
 
-            <div className="h-px flex-1 bg-slate-200" />
-          </div>
+            <span className="mt-2 text-xl font-medium tracking-[0.3em]">
+              SURURHOME
+            </span>
+          </Link>
 
-          {/* GitHub administrator login */}
-          <section
-            aria-labelledby="github-admin-login-heading"
-            className="rounded-2xl border border-slate-200 bg-slate-50/70 p-5"
-          >
-            <h2
-              id="github-admin-login-heading"
-              className="text-base font-semibold text-slate-900"
-            >
-              GitHub-administratör
+          <p className="mt-3 text-[10px] font-medium uppercase tracking-[0.25em] text-[#89776D]">
+            Hogar · Amor · Significado
+          </p>
+        </div>
+
+        {/* Login card */}
+
+        <div className="rounded-4xl border border-[#E8DFD9] bg-white p-6 shadow-[0_12px_60px_rgba(58,53,49,0.06)] sm:p-10">
+          <header className="text-center">
+            <h1 className="font-serif text-4xl font-medium tracking-tight">
+              Bienvenido
+            </h1>
+
+            <p className="mt-3 text-sm leading-6 text-[#756A63]">
+              Un espacio para tus pedidos, tus detalles y tus momentos
+              especiales.
+            </p>
+          </header>
+
+          {/* Customer authentication */}
+
+          <section aria-labelledby="customer-login-heading" className="mt-9">
+            <h2 id="customer-login-heading" className="text-sm font-semibold">
+              Accede a tu cuenta
             </h2>
 
-            <p className="mt-2 text-sm leading-6 text-slate-600">
-              Använd ditt godkända GitHub-konto för säker
-              administratörsinloggning.
+            <p className="mt-2 text-sm leading-6 text-[#756A63]">
+              Consulta tus pedidos y gestiona tu cuenta de forma sencilla.
             </p>
 
             <button
               type="button"
-              onClick={handleGithubLogin}
-              disabled={isGithubLoading}
-              className="mt-5 flex min-h-12 w-full items-center justify-center gap-3 rounded-xl bg-slate-950 px-5 py-3 font-semibold text-white shadow-sm transition hover:bg-slate-800 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-slate-950 disabled:cursor-not-allowed disabled:bg-slate-400"
+              disabled={isRedirecting || isLoading}
+              onClick={() => handleLogin("google")}
+              aria-busy={pendingProvider === "google"}
+              className="mt-5 flex min-h-14 w-full items-center justify-center gap-3 rounded-2xl border border-[#DED5CF] bg-white px-5 py-4 text-sm font-semibold transition hover:border-[#CDB5B1] hover:bg-[#FAF5F2] focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[#89776D] disabled:cursor-not-allowed disabled:opacity-60"
             >
-              {isGithubLoading ? (
+              {pendingProvider === "google" ? (
                 <>
-                  <svg
-                    aria-hidden="true"
-                    className="h-5 w-5 animate-spin"
-                    viewBox="0 0 24 24"
-                    fill="none"
-                  >
-                    <circle
-                      cx="12"
-                      cy="12"
-                      r="9"
-                      className="stroke-current opacity-25"
-                      strokeWidth="3"
-                    />
-                    <path
-                      d="M21 12a9 9 0 0 1-9 9"
-                      className="stroke-current"
-                      strokeWidth="3"
-                      strokeLinecap="round"
-                    />
-                  </svg>
-                  Ansluter till GitHub...
+                  <LoadingSpinner />
+                  Conectando con Google...
                 </>
               ) : (
                 <>
-                  <svg
-                    aria-hidden="true"
-                    width="21"
-                    height="21"
-                    viewBox="0 0 24 24"
-                    fill="currentColor"
-                  >
-                    <path d="M12 2C6.477 2 2 6.477 2 12c0 4.418 2.865 8.167 6.839 9.49.5.092.682-.217.682-.482 0-.237-.009-.866-.013-1.7-2.782.604-3.369-1.341-3.369-1.341-.455-1.157-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.004.071 1.532 1.03 1.532 1.03.892 1.529 2.341 1.087 2.91.831.091-.646.349-1.087.635-1.338-2.22-.252-4.555-1.11-4.555-4.943 0-1.091.39-1.984 1.029-2.683-.103-.253-.446-1.27.098-2.646 0 0 .84-.269 2.75 1.025A9.564 9.564 0 0 1 12 6.844a9.58 9.58 0 0 1 2.504.337c1.909-1.294 2.748-1.025 2.748-1.025.546 1.376.202 2.393.1 2.646.64.699 1.028 1.592 1.028 2.683 0 3.842-2.339 4.687-4.566 4.935.359.309.678.919.678 1.852 0 1.336-.012 2.415-.012 2.744 0 .267.18.578.688.48A10.002 10.002 0 0 0 22 12c0-5.523-4.477-10-10-10Z" />
-                  </svg>
-                  Fortsätt med GitHub
+                  <GoogleIcon />
+                  Continuar con Google
                 </>
               )}
             </button>
           </section>
 
-          {/* Existing administrator login */}
-          <section aria-labelledby="admin-login-heading" className="mt-6">
-            <h2
-              id="admin-login-heading"
-              className="text-base font-semibold text-slate-900"
-            >
-              Administratör med e-post
-            </h2>
+          {/* Security information */}
 
-            <p className="mt-2 text-sm leading-6 text-slate-600">
-              Logga in med e-post och lösenord för att hantera produkter och
-              ordrar.
+          <div className="mt-5 flex items-center justify-center gap-2 text-xs text-[#756A63]">
+            <LockIcon />
+
+            <span>Acceso seguro, sin contraseña propia</span>
+          </div>
+
+          {/* Error feedback */}
+
+          {error && (
+            <div
+              role="alert"
+              className="mt-5 rounded-xl border border-red-200 bg-red-50 p-4 text-sm leading-6 text-red-800"
+            >
+              {error}
+            </div>
+          )}
+
+          {isLoading && (
+            <p
+              role="status"
+              className="mt-5 text-center text-xs text-[#756A63]"
+            >
+              Comprobando tu sesión...
+            </p>
+          )}
+
+          {/* Guest shopping */}
+
+          <div className="mt-8 border-t border-[#E8DFD9] pt-6 text-center">
+            <p className="text-sm text-[#756A63]">
+              ¿Prefieres seguir sin iniciar sesión?
             </p>
 
-            <form onSubmit={handleSubmit} className="mt-6 space-y-5">
-              <div>
-                <label
-                  htmlFor="email"
-                  className="mb-2 block text-sm font-semibold text-slate-700"
-                >
-                  E-post
-                </label>
-
-                <input
-                  id="email"
-                  type="email"
-                  value={email}
-                  onChange={(event) => setEmail(event.target.value)}
-                  required
-                  autoComplete="email"
-                  className="w-full rounded-xl border border-slate-300 px-4 py-3 outline-none transition focus:border-slate-950 focus:ring-2 focus:ring-slate-950/10"
-                  placeholder="admin@example.com"
-                />
-              </div>
-
-              <div>
-                <label
-                  htmlFor="password"
-                  className="mb-2 block text-sm font-semibold text-slate-700"
-                >
-                  Lösenord
-                </label>
-
-                <input
-                  id="password"
-                  type="password"
-                  value={password}
-                  onChange={(event) => setPassword(event.target.value)}
-                  required
-                  autoComplete="current-password"
-                  className="w-full rounded-xl border border-slate-300 px-4 py-3 outline-none transition focus:border-slate-950 focus:ring-2 focus:ring-slate-950/10"
-                  placeholder="••••••••"
-                />
-              </div>
-
-              {error && (
-                <div
-                  role="alert"
-                  className="rounded-xl border border-red-200 bg-red-50 p-4 text-sm text-red-700"
-                >
-                  {error}
-                </div>
-              )}
-
-              <button
-                type="submit"
-                disabled={isSubmitting || isGithubLoading}
-                className="min-h-12 w-full rounded-xl bg-slate-950 px-5 py-3 font-semibold text-white transition-colors hover:bg-slate-800 disabled:cursor-not-allowed disabled:bg-slate-400"
-              >
-                {isSubmitting ? "Loggar in..." : "Logga in som administratör"}
-              </button>
-            </form>
-          </section>
+            <Link
+              to="/products"
+              className="mt-3 inline-flex min-h-11 items-center justify-center rounded-xl px-4 text-sm font-semibold underline decoration-[#CDB5B1] decoration-2 underline-offset-4 transition hover:text-[#89776D]"
+            >
+              Continuar comprando
+            </Link>
+          </div>
         </div>
+
+        {/* Administrator authentication */}
+
+        <details className="mt-6 rounded-2xl border border-[#E8DFD9] bg-white/70">
+          <summary className="cursor-pointer select-none rounded-2xl px-5 py-4 text-center text-xs font-medium text-[#756A63] transition hover:bg-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#89776D]">
+            Acceso de administración
+          </summary>
+
+          <section
+            aria-labelledby="admin-login-heading"
+            className="border-t border-[#E8DFD9] px-5 pb-5 pt-4"
+          >
+            <h2 id="admin-login-heading" className="text-sm font-semibold">
+              Administración de SururHome
+            </h2>
+
+            <p className="mt-2 text-xs leading-5 text-[#756A63]">
+              Acceso exclusivo para cuentas de GitHub autorizadas.
+            </p>
+
+            <button
+              type="button"
+              disabled={isRedirecting || isLoading}
+              onClick={() => handleLogin("github")}
+              aria-busy={pendingProvider === "github"}
+              className="mt-4 flex min-h-12 w-full items-center justify-center gap-3 rounded-xl bg-[#3A3531] px-5 py-3 text-sm font-semibold text-white transition hover:bg-[#554A43] focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[#89776D] disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              {pendingProvider === "github" ? (
+                <>
+                  <LoadingSpinner />
+                  Conectando con GitHub...
+                </>
+              ) : (
+                <>
+                  <GithubIcon />
+                  Continuar con GitHub
+                </>
+              )}
+            </button>
+          </section>
+        </details>
+
+        {/* Footer */}
+
+        <p className="mt-8 text-center text-xs leading-5 text-[#89776D]">
+          © {CURRENT_YEAR} SururHome
+        </p>
       </div>
     </main>
   );

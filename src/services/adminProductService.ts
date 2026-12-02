@@ -1,426 +1,538 @@
-import { supabase } from "../lib/supabase";
+import type {
+  Category,
+  Collection,
+  ProductPublicationStatus,
+} from "../types/catalog";
+
+// ============================================================
+// TYPES
+// ============================================================
 
 export type ProductFormData = {
   name: string;
   description: string;
   price: number;
   stock: number;
+  categoryId: string | null;
+  articleNumber: string | null;
+};
+
+export type AdminProduct = ProductFormData & {
+  id: string;
   category: string;
+  imageUrl: string | null;
+  publicationStatus: ProductPublicationStatus;
+  publishedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+  collectionIds: string[];
+};
+
+export type AdminProductCatalog = {
+  categories: Category[];
+  collections: Collection[];
+};
+
+export type SearchSyncResult = {
+  status: "synced" | "failed" | "not_required";
+  warning: string | null;
+};
+
+export type ProductMutationResult = {
+  message: string;
+  data: AdminProduct;
+  searchSync: SearchSyncResult;
+};
+
+type ProductListResponse = {
+  data: AdminProduct[];
+  pagination: {
+    page: number;
+    limit: number;
+    hasNextPage: boolean;
+  };
+};
+
+type DataResponse<T> = {
+  data: T;
 };
 
 type UploadedImage = {
+  success: boolean;
   path: string;
   publicUrl: string;
 };
 
-const PRODUCT_BUCKET = "product-images";
+type ProductListOptions = {
+  page?: number;
+  limit?: number;
+  publicationStatus?: ProductPublicationStatus;
+  categoryId?: string;
+  signal?: AbortSignal;
+};
+
+// ============================================================
+// CONFIGURATION
+// ============================================================
 
 const API_BASE_URL = (
-  import.meta.env.VITE_API_URL || "http://localhost:3001"
-).replace(/\/$/, "");
+  import.meta.env.VITE_API_BASE_URL ||
+  import.meta.env.VITE_API_URL ||
+  ""
+).replace(/\/+$/, "");
 
-function validateImage(file: File): void {
-  if (file.type !== "image/jpeg") {
-    throw new Error("Endast JPG-bilder stöds.");
-  }
+const REQUEST_TIMEOUT_MS = 30000;
 
-  if (file.size > 5 * 1024 * 1024) {
-    throw new Error("Bilden får vara högst 5 MB.");
-  }
-}
+const UPLOAD_TIMEOUT_MS = 60000;
 
-async function getAdminAccessToken(): Promise<string> {
-  const { data, error } = await supabase.auth.getSession();
+const MAX_IMAGE_SIZE = 5 * 1024 * 1024;
 
-  if (error) {
-    throw new Error(
-      "Kunde inte läsa administratörssessionen.",
-      { cause: error },
-    );
-  }
+// ============================================================
+// ERROR HANDLING
+// ============================================================
 
-  const accessToken = data.session?.access_token;
+export class AdminProductError extends Error {
+  readonly status: number;
+  readonly code: string;
 
-  if (!accessToken) {
-    throw new Error("Ingen aktiv administratörssession.");
-  }
-
-  return accessToken;
-}
-
-async function getApiError(
-  response: Response,
-  fallbackMessage: string,
-): Promise<string> {
-  try {
-    const result: { error?: string } = await response.json();
-
-    return result.error || fallbackMessage;
-  } catch {
-    return fallbackMessage;
-  }
-}
-
-/**
- * Uploads a product image through the Express backend.
- * The browser no longer uploads directly to Supabase Storage.
- */
-async function uploadProductImage(
-  file: File,
-): Promise<UploadedImage> {
-  validateImage(file);
-
-  const accessToken = await getAdminAccessToken();
-
-  const formData = new FormData();
-  formData.append("file", file);
-
-  const response = await fetch(
-    `${API_BASE_URL}/api/product-images/upload`,
-    {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${accessToken}`,
-      },
-      body: formData,
-    },
-  );
-
-  if (!response.ok) {
-    const message = await getApiError(
-      response,
-      "Kunde inte ladda upp produktbilden.",
-    );
-
-    throw new Error(message);
-  }
-
-  const result: {
-    success?: boolean;
-    path?: string;
-    publicUrl?: string;
-  } = await response.json();
-
-  if (
-    !result.success ||
-    !result.path ||
-    !result.publicUrl
+  constructor(
+    message: string,
+    status: number,
+    code: string,
   ) {
-    throw new Error(
-      "Servern returnerade ett ogiltigt svar vid bilduppladdning.",
-    );
-  }
+    super(message);
 
-  return {
-    path: result.path,
-    publicUrl: result.publicUrl,
-  };
+    this.name = "AdminProductError";
+    this.status = status;
+    this.code = code;
+  }
 }
 
-/**
- * Removes an unused product image through Express.
- */
-async function removeProductImage(
+function isRecord(
+  value: unknown,
+): value is Record<string, unknown> {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    !Array.isArray(value)
+  );
+}
+
+function getErrorMessage(status: number): string {
+  switch (status) {
+    case 400:
+      return "Los datos proporcionados no son válidos.";
+
+    case 401:
+      return "Tu sesión ha caducado. Inicia sesión con GitHub.";
+
+    case 403:
+      return "No tienes permiso para realizar esta operación.";
+
+    case 404:
+      return "No se ha encontrado el recurso solicitado.";
+
+    case 409:
+      return "No se puede completar la operación en el estado actual.";
+
+    case 413:
+      return "El archivo supera el tamaño permitido.";
+
+    case 429:
+      return "Demasiadas solicitudes. Inténtalo más tarde.";
+
+    default:
+      return "No se ha podido completar la operación.";
+  }
+}
+
+// ============================================================
+// AUTHENTICATED API CLIENT
+// ============================================================
+
+async function adminRequest<T>(
   path: string,
-): Promise<void> {
-  const accessToken = await getAdminAccessToken();
+  options: RequestInit = {},
+  timeout = REQUEST_TIMEOUT_MS,
+): Promise<T> {
+  const headers = new Headers(options.headers);
 
-  const response = await fetch(
-    `${API_BASE_URL}/api/product-images`,
-    {
-      method: "DELETE",
-      headers: {
-        Authorization: `Bearer ${accessToken}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({ path }),
-    },
-  );
+  headers.set("Accept", "application/json");
 
-  if (!response.ok) {
-    const message = await getApiError(
-      response,
-      "Kunde inte ta bort produktbilden.",
-    );
+  const timeoutSignal = AbortSignal.timeout(timeout);
 
-    throw new Error(message);
-  }
+  const signal = options.signal
+    ? AbortSignal.any([
+      options.signal,
+      timeoutSignal,
+    ])
+    : timeoutSignal;
 
-  const result: {
-    success?: boolean;
-    removed?: boolean;
-  } = await response.json();
+  let response: Response;
 
-  if (!result.success || !result.removed) {
-    throw new Error(
-      "Servern kunde inte bekräfta att bilden togs bort.",
-    );
-  }
-}
-
-function getStoragePathFromPublicUrl(
-  publicUrl: string,
-): string | null {
-  const marker = `/storage/v1/object/public/${PRODUCT_BUCKET}/`;
-
-  const markerIndex = publicUrl.indexOf(marker);
-
-  if (markerIndex === -1) {
-    return null;
-  }
-
-  const path = publicUrl.slice(
-    markerIndex + marker.length,
-  );
-
-  return decodeURIComponent(path);
-}
-
-/**
- * Synchronizes a product with Algolia through Express.
- *
- * Synchronization is best-effort for product creation
- * and updates.
- */
-async function syncProductWithAlgolia(
-  productId: string,
-): Promise<void> {
   try {
-    const accessToken = await getAdminAccessToken();
-
-    const response = await fetch(
-      `${API_BASE_URL}/api/algolia/products/${
-        encodeURIComponent(
-          productId,
-        )
-      }/sync`,
+    response = await fetch(
+      `${API_BASE_URL}${path}`,
       {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${accessToken}`,
-        },
+        ...options,
+        headers,
+        signal,
+
+        credentials: "include",
+
+        cache: "no-store",
       },
     );
-
-    if (!response.ok) {
-      throw new Error(
-        `Algolia synchronization request failed: ${response.status}`,
-      );
-    }
-
-    const result: {
-      success?: boolean;
-      synced?: boolean;
-    } = await response.json();
-
-    if (!result.synced) {
-      throw new Error(
-        "Backend could not confirm Algolia synchronization.",
-      );
-    }
   } catch (error) {
-    console.warn(
-      "Product saved in Supabase, but Algolia synchronization failed:",
-      error,
-    );
-  }
-}
-
-/**
- * Removes a deleted product from Algolia.
- */
-async function removeProductFromAlgolia(
-  productId: string,
-): Promise<void> {
-  const accessToken = await getAdminAccessToken();
-
-  const response = await fetch(
-    `${API_BASE_URL}/api/algolia/products/${
-      encodeURIComponent(
-        productId,
-      )
-    }/sync`,
-    {
-      method: "DELETE",
-      headers: {
-        Authorization: `Bearer ${accessToken}`,
-      },
-    },
-  );
-
-  if (!response.ok) {
-    throw new Error(
-      `Algolia deletion request failed: ${response.status}`,
-    );
-  }
-
-  const result: {
-    success?: boolean;
-    removed?: boolean;
-  } = await response.json();
-
-  if (!result.success || !result.removed) {
-    throw new Error(
-      "Algolia could not confirm product removal.",
-    );
-  }
-}
-
-/**
- * Creates a product with an image uploaded through Express.
- */
-export async function createAdminProduct(
-  product: ProductFormData,
-  image: File,
-): Promise<void> {
-  const uploadedImage = await uploadProductImage(image);
-
-  const { data, error } = await supabase
-    .from("products")
-    .insert({
-      name: product.name.trim(),
-      description: product.description.trim(),
-      price: product.price,
-      stock: product.stock,
-      category: product.category.trim(),
-      image_url: uploadedImage.publicUrl,
-    })
-    .select("id")
-    .single();
-
-  if (error) {
-    await removeProductImage(
-      uploadedImage.path,
-    ).catch(console.error);
-
-    throw new Error(
-      `Kunde inte skapa produkten: ${error.message}`,
-      { cause: error },
-    );
-  }
-
-  await syncProductWithAlgolia(data.id);
-}
-
-/**
- * Updates a product and optionally replaces its image.
- */
-export async function updateAdminProduct(
-  productId: string,
-  product: ProductFormData,
-  currentImageUrl: string,
-  newImage?: File,
-): Promise<void> {
-  let uploadedImage: UploadedImage | null = null;
-
-  if (newImage) {
-    uploadedImage = await uploadProductImage(newImage);
-  }
-
-  const imageUrl = uploadedImage?.publicUrl ?? currentImageUrl;
-
-  const { data, error } = await supabase
-    .from("products")
-    .update({
-      name: product.name.trim(),
-      description: product.description.trim(),
-      price: product.price,
-      stock: product.stock,
-      category: product.category.trim(),
-      image_url: imageUrl,
-      updated_at: new Date().toISOString(),
-    })
-    .eq("id", productId)
-    .select("id")
-    .single();
-
-  if (error) {
-    if (uploadedImage) {
-      await removeProductImage(
-        uploadedImage.path,
-      ).catch(console.error);
+    if (options.signal?.aborted) {
+      throw error;
     }
 
-    throw new Error(
-      `Kunde inte uppdatera produkten: ${error.message}`,
-      { cause: error },
+    if (timeoutSignal.aborted) {
+      throw new AdminProductError(
+        "La solicitud está tardando demasiado. Comprueba los datos antes de volver a intentarlo.",
+        0,
+        "REQUEST_TIMEOUT",
+      );
+    }
+
+    throw new AdminProductError(
+      "No se ha podido conectar con el servidor.",
+      0,
+      "NETWORK_ERROR",
     );
   }
 
-  if (
-    uploadedImage &&
-    currentImageUrl !== uploadedImage.publicUrl
-  ) {
-    const oldImagePath = getStoragePathFromPublicUrl(currentImageUrl);
+  let result: unknown = null;
 
-    if (oldImagePath !== null) {
-      try {
-        await removeProductImage(oldImagePath);
-      } catch (error) {
-        console.error(
-          "Could not remove previous product image:",
-          error,
+  if (response.status !== 204) {
+    try {
+      result = await response.json();
+    } catch {
+      if (response.ok) {
+        throw new AdminProductError(
+          "El servidor ha devuelto una respuesta no válida.",
+          response.status,
+          "INVALID_RESPONSE",
         );
       }
     }
   }
 
-  await syncProductWithAlgolia(data.id);
+  if (!response.ok) {
+    const message = isRecord(result) &&
+        typeof result.error === "string"
+      ? result.error
+      : getErrorMessage(response.status);
+
+    const code = isRecord(result) &&
+        typeof result.code === "string"
+      ? result.code
+      : "REQUEST_FAILED";
+
+    throw new AdminProductError(
+      message,
+      response.status,
+      code,
+    );
+  }
+
+  return result as T;
 }
 
-/**
- * Deletes a product from Supabase and Algolia,
- * then removes its managed image through Express.
- */
-export async function deleteAdminProduct(
+function jsonRequest(
+  method: "POST" | "PATCH" | "PUT" | "DELETE",
+  body: unknown,
+): RequestInit {
+  return {
+    method,
+
+    headers: {
+      "Content-Type": "application/json",
+    },
+
+    body: JSON.stringify(body),
+  };
+}
+
+// ============================================================
+// PRODUCT IMAGES
+// ============================================================
+
+function validateImage(file: File): void {
+  if (file.type !== "image/jpeg") {
+    throw new Error(
+      "Selecciona una imagen en formato JPG o JPEG.",
+    );
+  }
+
+  if (file.size === 0) {
+    throw new Error(
+      "La imagen seleccionada está vacía.",
+    );
+  }
+
+  if (file.size > MAX_IMAGE_SIZE) {
+    throw new Error(
+      "La imagen no puede superar los 5 MB.",
+    );
+  }
+}
+
+export async function uploadProductImage(
+  file: File,
+): Promise<UploadedImage> {
+  validateImage(file);
+
+  const formData = new FormData();
+
+  formData.append("file", file);
+
+  const result = await adminRequest<UploadedImage>(
+    "/api/product-images/upload",
+    {
+      method: "POST",
+      body: formData,
+    },
+    UPLOAD_TIMEOUT_MS,
+  );
+
+  if (
+    !result ||
+    result.success !== true ||
+    typeof result.path !== "string" ||
+    typeof result.publicUrl !== "string"
+  ) {
+    throw new Error(
+      "No se ha podido verificar la imagen subida.",
+    );
+  }
+
+  const imageUrl = new URL(result.publicUrl);
+
+  if (imageUrl.protocol !== "https:") {
+    throw new Error(
+      "La URL de la imagen no es segura.",
+    );
+  }
+
+  return result;
+}
+
+// ============================================================
+// ADMINISTRATOR CATALOG
+// ============================================================
+
+export async function getAdminCatalog(
+  signal?: AbortSignal,
+): Promise<AdminProductCatalog> {
+  const [categories, collections] = await Promise.all([
+    adminRequest<DataResponse<Category[]>>(
+      "/api/admin/catalog/categories",
+      { signal },
+    ),
+
+    adminRequest<DataResponse<Collection[]>>(
+      "/api/admin/catalog/collections",
+      { signal },
+    ),
+  ]);
+
+  if (
+    !Array.isArray(categories?.data) ||
+    !Array.isArray(collections?.data)
+  ) {
+    throw new Error(
+      "No se ha podido cargar el catálogo.",
+    );
+  }
+
+  return {
+    categories: categories.data,
+    collections: collections.data,
+  };
+}
+
+// ============================================================
+// PRODUCT QUERIES
+// ============================================================
+
+export async function getAdminProducts(
+  options: ProductListOptions = {},
+): Promise<ProductListResponse> {
+  const params = new URLSearchParams({
+    page: String(options.page ?? 1),
+
+    limit: String(options.limit ?? 50),
+  });
+
+  if (options.publicationStatus) {
+    params.set(
+      "publicationStatus",
+      options.publicationStatus,
+    );
+  }
+
+  if (options.categoryId) {
+    params.set(
+      "categoryId",
+      options.categoryId,
+    );
+  }
+
+  const result = await adminRequest<ProductListResponse>(
+    `/api/admin/products?${params}`,
+    {
+      signal: options.signal,
+    },
+  );
+
+  if (
+    !Array.isArray(result?.data) ||
+    typeof result.pagination?.hasNextPage !== "boolean"
+  ) {
+    throw new Error(
+      "No se ha podido verificar la lista de productos.",
+    );
+  }
+
+  return result;
+}
+
+export async function getAdminProduct(
   productId: string,
-  currentImageUrl: string,
-): Promise<void> {
-  await getAdminAccessToken();
+  signal?: AbortSignal,
+): Promise<AdminProduct> {
+  const result = await adminRequest<DataResponse<AdminProduct>>(
+    `/api/admin/products/${encodeURIComponent(productId)}`,
+    { signal },
+  );
 
-  const { data, error } = await supabase
-    .from("products")
-    .delete()
-    .eq("id", productId)
-    .select("id");
+  return result.data;
+}
 
-  if (error) {
-    throw new Error(
-      `Kunde inte ta bort produkten: ${error.message}`,
-      { cause: error },
-    );
-  }
+// ============================================================
+// PRODUCT CREATION
+// ============================================================
 
-  if (!data || data.length === 0) {
-    throw new Error(
-      "Produkten kunde inte hittas eller tas bort.",
-    );
-  }
+export async function createAdminProduct(
+  product: ProductFormData,
+  image?: File,
+): Promise<ProductMutationResult> {
+  const uploadedImage = image ? await uploadProductImage(image) : null;
 
-  try {
-    await removeProductFromAlgolia(productId);
-  } catch (error) {
-    console.error(
-      "Product deleted from Supabase, but Algolia removal failed:",
-      error,
-    );
+  return adminRequest<ProductMutationResult>(
+    "/api/admin/products",
+    jsonRequest("POST", {
+      name: product.name.trim(),
 
-    throw new Error(
-      "Produkten har tagits bort från databasen, men kunde inte tas bort från Algolia. Sökindexet behöver synkroniseras.",
-      { cause: error },
-    );
-  }
+      description: product.description.trim(),
 
-  const imagePath = getStoragePathFromPublicUrl(currentImageUrl);
+      price: product.price,
 
-  if (imagePath !== null) {
-    try {
-      await removeProductImage(imagePath);
-    } catch (error) {
-      console.warn(
-        "Product deleted, but its image could not be removed:",
-        error,
-      );
-    }
-  }
+      stock: product.stock,
+
+      categoryId: product.categoryId,
+
+      articleNumber: product.articleNumber?.trim() || null,
+
+      imageUrl: uploadedImage?.publicUrl ?? null,
+    }),
+  );
+}
+
+// ============================================================
+// PRODUCT UPDATES
+// ============================================================
+
+export async function updateAdminProduct(
+  productId: string,
+  product: Partial<ProductFormData>,
+  newImage?: File,
+): Promise<ProductMutationResult> {
+  const uploadedImage = newImage ? await uploadProductImage(newImage) : null;
+
+  const payload = {
+    ...product,
+
+    ...(product.name !== undefined ? { name: product.name.trim() } : {}),
+
+    ...(product.description !== undefined
+      ? {
+        description: product.description.trim(),
+      }
+      : {}),
+
+    ...(product.articleNumber !== undefined
+      ? {
+        articleNumber: product.articleNumber?.trim() || null,
+      }
+      : {}),
+
+    ...(uploadedImage ? { imageUrl: uploadedImage.publicUrl } : {}),
+  };
+
+  return adminRequest<ProductMutationResult>(
+    `/api/admin/products/${encodeURIComponent(productId)}`,
+    jsonRequest("PATCH", payload),
+  );
+}
+
+// ============================================================
+// PRODUCT PUBLICATION
+// ============================================================
+
+export async function updateProductPublication(
+  productId: string,
+  publicationStatus: ProductPublicationStatus,
+): Promise<ProductMutationResult> {
+  return adminRequest<ProductMutationResult>(
+    `/api/admin/products/${encodeURIComponent(productId)}/publication`,
+    jsonRequest("PATCH", {
+      publicationStatus,
+    }),
+  );
+}
+
+export async function publishAdminProduct(
+  productId: string,
+): Promise<ProductMutationResult> {
+  return updateProductPublication(
+    productId,
+    "active",
+  );
+}
+
+export async function unpublishAdminProduct(
+  productId: string,
+): Promise<ProductMutationResult> {
+  return updateProductPublication(
+    productId,
+    "draft",
+  );
+}
+
+export async function archiveAdminProduct(
+  productId: string,
+): Promise<ProductMutationResult> {
+  return updateProductPublication(
+    productId,
+    "archived",
+  );
+}
+
+// ============================================================
+// PRODUCT COLLECTIONS
+// ============================================================
+
+export async function updateProductCollections(
+  productId: string,
+  collectionIds: string[],
+): Promise<ProductMutationResult> {
+  return adminRequest<ProductMutationResult>(
+    `/api/admin/products/${encodeURIComponent(productId)}/collections`,
+    jsonRequest("PUT", {
+      collectionIds: [...new Set(collectionIds)],
+    }),
+  );
 }

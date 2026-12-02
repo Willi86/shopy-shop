@@ -1,10 +1,9 @@
 import "dotenv/config";
-import { createStripeWebhookRouter } from "./payments/stripeWebhookRoutes.js";
-import { startOrderConfirmationWorker } from "./emails/orderConfirmationWorker.js";
+
 // ============================================================
 // 1. IMPORTS
 // ============================================================
-import { createProductImageRouter } from "./integrations/productImageRoutes.js";
+
 import express from "express";
 import cors from "cors";
 import helmet from "helmet";
@@ -12,29 +11,47 @@ import multer from "multer";
 import { XMLParser, XMLValidator } from "fast-xml-parser";
 import { z } from "zod";
 import Stripe from "stripe";
+import { algoliasearch } from "algoliasearch";
+
+import { createProductSearchRouter } from "./catalog/productSearchRoutes.js";
+import { createAdminCatalogRouter } from "./catalog/adminCatalogRoutes.js";
+import { createAdminProductRouter } from "./catalog/adminProductRoutes.js";
+
+import { createStripeWebhookRouter } from "./payments/stripeWebhookRoutes.js";
 import { createStripeCheckoutRouter } from "./payments/stripeCheckoutRoutes.js";
 import { createCheckoutRecoveryRouter } from "./payments/checkoutRecoveryRoutes.js";
-import { algoliasearch } from "algoliasearch";
-import { createSupplierRouter } from "./integrations/supplierRoutes.js";
 import { createStripeCheckoutStatusRouter } from "./payments/stripeCheckoutStatusRoutes.js";
+
 import { createOrderConfirmationRouter } from "./orders/orderConfirmationRoutes.js";
+import { startOrderConfirmationWorker } from "./emails/orderConfirmationWorker.js";
+
+import { createCustomerSupportRouter } from "./support/customerSupportRoutes.js";
+import { createInboundSupportRouter } from "./support/inboundSupportRoutes.js";
+import { createAdminSupportRouter } from "./admin/adminSupportRoutes.js";
+import { createAdminOrderRouter } from "./admin/adminOrderRoutes.js";
+import { createCustomerOrderRouter } from "./customers/customerOrderRoutes.js";
+
+import { createProductImageRouter } from "./integrations/productImageRoutes.js";
+import { createSupplierRouter } from "./integrations/supplierRoutes.js";
+import { createAlgoliaRouter } from "./integrations/algoliaRoutes.js";
+import { syncProduct } from "./integrations/algoliaSync.js";
+
 import {
   getServicePoints,
   getEstimatedDelivery,
   normalizePostalCode,
   shippingConfig,
 } from "./shipping/shippingService.js";
-import { createAlgoliaRouter } from "./integrations/algoliaRoutes.js";
+
 import googleAuthRoutes, {
   optionalCustomer,
 } from "../auth/googleAuthRoutes.js";
 
-import { createCustomerOrderRouter } from "./customers/customerOrderRoutes.js";
 import githubAuthRoutes, {
   requireGithubAdmin,
 } from "../auth/githubAuthRoutes.js";
-import { createAdminOrderRouter } from "./admin/adminOrderRoutes.js";
 
+// ============================================================
 // 2. APPLICATION AND ENVIRONMENT CONFIGURATION
 // ============================================================
 
@@ -44,24 +61,48 @@ const PORT = Number(process.env.PORT ?? 3001);
 
 const FRONTEND_ORIGIN = process.env.FRONTEND_ORIGIN ?? "http://localhost:5173";
 
-// Supabase configuration
+// Supabase configuration.
+
 const SUPABASE_URL = process.env.SUPABASE_URL?.replace(/\/$/, "");
+
 const SUPABASE_PUBLISHABLE_KEY = process.env.SUPABASE_PUBLISHABLE_KEY;
+
 const SUPABASE_SERVICE_ROLE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY;
 
-// Stripe configuration
+// Stripe configuration.
+
 const STRIPE_SECRET_KEY = process.env.STRIPE_SECRET_KEY;
+
 const STRIPE_WEBHOOK_SECRET = process.env.STRIPE_WEBHOOK_SECRET;
 
-// Algolia configuration
+// Algolia configuration.
+
 const ALGOLIA_APP_ID = process.env.ALGOLIA_APP_ID;
 
-// The write key is currently used only on the backend.
-// Prefer ALGOLIA_SEARCH_API_KEY when it is available.
+// Prefer the dedicated search key when available.
+
 const ALGOLIA_API_KEY =
   process.env.ALGOLIA_SEARCH_API_KEY || process.env.ALGOLIA_WRITE_API_KEY;
 
 const ALGOLIA_INDEX_NAME = process.env.ALGOLIA_INDEX_NAME || "products";
+
+// Inbound support email configuration.
+//
+// Disabled by default until the production webhook
+// endpoint and signing secret are configured.
+//
+// When enabled, the inbound router validates all
+// required credentials and rejects invalid configuration.
+
+const supportInboundConfig = z
+  .enum(["true", "false"])
+  .safeParse(process.env.SUPPORT_INBOUND_ENABLED ?? "false");
+
+if (!supportInboundConfig.success) {
+  throw new Error("SUPPORT_INBOUND_ENABLED must be either true or false");
+}
+
+const SUPPORT_INBOUND_ENABLED = supportInboundConfig.data === "true";
 
 // ============================================================
 // 3. VALIDATE REQUIRED ENVIRONMENT VARIABLES
@@ -83,19 +124,6 @@ if (!ALGOLIA_APP_ID || !ALGOLIA_API_KEY) {
   throw new Error("Missing Algolia environment variables");
 }
 
-// Optional: fail fast on Google OAuth misconfiguration.
-// Remove the comment markers to enable.
-//
-// if (
-//   !process.env.GOOGLE_CLIENT_ID ||
-//   !process.env.GOOGLE_CLIENT_SECRET ||
-//   !process.env.GOOGLE_CALLBACK_URL ||
-//   !process.env.CUSTOMER_SESSION_SECRET ||
-//   process.env.CUSTOMER_SESSION_SECRET.length < 32
-// ) {
-//   throw new Error("Missing Google OAuth environment configuration");
-// }
-
 // ============================================================
 // 4. INITIALIZE EXTERNAL SERVICES
 // ============================================================
@@ -115,7 +143,13 @@ app.use(helmet());
 app.use(
   cors({
     origin: FRONTEND_ORIGIN,
+
     credentials: true,
+
+    // Allow browser clients to read the server-provided
+    // waiting time after a rate-limited request.
+
+    exposedHeaders: ["Retry-After"],
   }),
 );
 
@@ -129,19 +163,24 @@ app.use(
 async function paymentDb(path, options = {}) {
   const headers = {
     apikey: SUPABASE_SERVICE_ROLE_KEY,
+
     "Content-Type": "application/json",
+
     ...options.headers,
   };
 
   // Legacy service_role keys are JWTs.
   // Modern sb_secret_ keys must not be used as JWTs.
+
   if (!SUPABASE_SERVICE_ROLE_KEY.startsWith("sb_secret_")) {
     headers.Authorization = `Bearer ${SUPABASE_SERVICE_ROLE_KEY}`;
   }
 
   const response = await fetch(`${SUPABASE_URL}${path}`, {
     ...options,
+
     headers,
+
     signal: AbortSignal.timeout(10000),
   });
 
@@ -156,9 +195,14 @@ async function paymentDb(path, options = {}) {
   }
 
   if (!response.ok) {
+    // Do not log full database responses.
+    // They may contain customer data or private email payloads.
+
     console.error("Supabase database error:", {
       status: response.status,
-      details: data,
+
+      code:
+        typeof data?.code === "string" ? data.code : "DATABASE_REQUEST_FAILED",
     });
 
     throw new Error(`Supabase request failed: ${response.status}`);
@@ -168,23 +212,49 @@ async function paymentDb(path, options = {}) {
 }
 
 // ============================================================
-// 7. SECURE STRIPE WEBHOOK
-// Must be registered before express.json()
+// 7. RAW-BODY WEBHOOK ROUTES
 // ============================================================
+
+// All signature-verified webhook routes must be registered
+// before express.json() consumes the original request body.
+
+// Stripe payment webhook.
 
 app.use(
   "/api",
   createStripeWebhookRouter({
     stripe,
+
     paymentDb,
+
     webhookSecret: STRIPE_WEBHOOK_SECRET,
   }),
 );
+
+// Resend inbound support webhook.
+//
+// The router is mounted only when explicitly enabled.
+// Its signature verification is never bypassed.
+
+if (SUPPORT_INBOUND_ENABLED) {
+  app.use(
+    "/api",
+    createInboundSupportRouter({
+      paymentDb,
+    }),
+  );
+
+  console.info("[SUPPORT] Inbound email webhook enabled");
+} else {
+  console.info("[SUPPORT] Inbound email webhook disabled");
+}
+
 // ============================================================
-// 9. STANDARD JSON MIDDLEWARE
+// 8. STANDARD JSON MIDDLEWARE
 // ============================================================
 
-// This must appear after the raw-body webhook routes.
+// Register the JSON parser only once, after raw-body webhooks.
+
 app.use(
   express.json({
     limit: "100kb",
@@ -192,39 +262,60 @@ app.use(
 );
 
 // ============================================================
-// 9.1 CUSTOMER AUTH (GOOGLE OAUTH)
+// 9. AUTHENTICATION
 // ============================================================
 
-// Mounted immediately after express.json() so the auth routes
-// have access to parsed JSON bodies, while the Stripe
-// payment webhook above keeps its raw-body signature checks.
-// Google/customer authentication remains unchanged.
+// Google customer authentication.
+
 app.use("/api/auth", googleAuthRoutes);
 
 // GitHub administrator authentication.
+
 app.use("/api/auth", githubAuthRoutes);
 
+// All administrator operations use GitHub sessions.
+
+function requireAdmin(req, res, next) {
+  return requireGithubAdmin(req, res, next);
+}
+
+// ============================================================
+// 10. ORDER MANAGEMENT
+// ============================================================
+
 // GitHub administrator order management.
+
 app.use(
   "/api/admin",
   requireGithubAdmin,
-  createAdminOrderRouter({ paymentDb }),
+  createAdminOrderRouter({
+    paymentDb,
+  }),
 );
-// Customer order history — requires Google authentication.
-app.use("/api/customers", createCustomerOrderRouter({ paymentDb }));
-// 10. HEALTH CHECK
+
+// Customer order history requires Google authentication.
+
+app.use(
+  "/api/customers",
+  createCustomerOrderRouter({
+    paymentDb,
+  }),
+);
+
+// ============================================================
+// 11. HEALTH CHECK
 // ============================================================
 
-// GET /api/health
 app.get("/api/health", (_req, res) => {
   return res.json({
     status: "ok",
+
     service: "shopy-shop-api",
   });
 });
 
 // ============================================================
-// 11. SHIPPING API - LABB 5
+// 12. SHIPPING API
 // ============================================================
 
 // The current adapter is a PostNord mock.
@@ -235,6 +326,7 @@ const shippingPostalCodeSchema = z.object({
 });
 
 // GET /api/shipping/options?postalCode=11122
+
 app.get("/api/shipping/options", async (req, res) => {
   const parsed = shippingPostalCodeSchema.safeParse(req.query);
 
@@ -249,27 +341,38 @@ app.get("/api/shipping/options", async (req, res) => {
 
     const [servicePoints, estimatedDelivery] = await Promise.all([
       getServicePoints(postalCode),
+
       getEstimatedDelivery(postalCode),
     ]);
 
     return res.json({
       provider: shippingConfig.provider,
+
       postalCode,
+
       methods: [
         {
           id: "pickup",
+
           name: "Hämta hos ombud",
+
           price: shippingConfig.prices.pickup,
         },
         {
           id: "home",
+
           name: "Hemleverans",
+
           price: shippingConfig.prices.home,
         },
       ],
+
       freeShippingThreshold: shippingConfig.freeShippingThreshold,
+
       servicePoints,
+
       estimatedDelivery,
+
       isMock: true,
     });
   } catch (error) {
@@ -288,320 +391,124 @@ app.get("/api/shipping/options", async (req, res) => {
 });
 
 // ============================================================
-// 12. PRODUCT SEARCH - SUPABASE + ALGOLIA
+// 13. PRODUCT SEARCH
 // ============================================================
 
-// Without a search query:
-//   Supabase provides products and standard sorting.
-//
-// With a search query:
-//   Algolia provides typo-tolerant search.
-//
-// Both branches return the same response format so the
-// existing React ProductsPage.tsx continues to work.
+// Supabase is authoritative for public product availability.
+// Algolia provides typo-tolerant search.
 
-const searchSchema = z.object({
-  q: z.string().trim().max(120).default(""),
+app.use(
+  "/api",
+  createProductSearchRouter({
+    supabaseUrl: SUPABASE_URL,
 
-  category: z.string().trim().max(80).default(""),
+    supabasePublishableKey: SUPABASE_PUBLISHABLE_KEY,
 
-  sort: z
-    .enum(["newest", "price_asc", "price_desc", "name", "name_asc"])
-    .default("newest"),
+    algolia,
 
-  page: z.coerce.number().int().min(1).max(10000).default(1),
-
-  limit: z.coerce.number().int().min(1).max(50).default(12),
-});
-
-// ------------------------------------------------------------
-// 12.1 Sort Algolia search results
-// ------------------------------------------------------------
-
-function sortAlgoliaProducts(products, sort) {
-  const result = [...products];
-
-  switch (sort) {
-    case "price_asc":
-      result.sort((a, b) => Number(a.price) - Number(b.price));
-      break;
-
-    case "price_desc":
-      result.sort((a, b) => Number(b.price) - Number(a.price));
-      break;
-
-    case "name":
-    case "name_asc":
-      result.sort((a, b) => String(a.name).localeCompare(String(b.name), "sv"));
-      break;
-
-    default:
-      // Preserve Algolia relevance ordering.
-      break;
-  }
-
-  return result;
-}
-
-// ------------------------------------------------------------
-// 12.2 GET /api/products/search
-// ------------------------------------------------------------
-
-app.get("/api/products/search", async (req, res) => {
-  const parsed = searchSchema.safeParse(req.query);
-
-  if (!parsed.success) {
-    return res.status(400).json({
-      error: "Invalid search parameters",
-      details: z.treeifyError(parsed.error),
-    });
-  }
-
-  const { q, category, sort, page, limit } = parsed.data;
-
-  try {
-    // ------------------------------------------------------
-    // 12.3 Supabase listing (empty search)
-    // ------------------------------------------------------
-
-    if (!q) {
-      const filters = new URLSearchParams({
-        select: "id,name,description,price,image_url,stock,category",
-        offset: String((page - 1) * limit),
-        limit: String(limit),
-      });
-
-      if (category) {
-        const safeCategory = category.replace(/[(),"]/g, "");
-
-        filters.set("category", `eq.${safeCategory}`);
-      }
-
-      const sorting = {
-        newest: "created_at.desc",
-        price_asc: "price.asc",
-        price_desc: "price.desc",
-        name: "name.asc",
-        name_asc: "name.asc",
-      };
-
-      filters.set("order", sorting[sort]);
-
-      const response = await fetch(
-        `${SUPABASE_URL}/rest/v1/products?${filters}`,
-        {
-          headers: {
-            apikey: SUPABASE_PUBLISHABLE_KEY,
-            Prefer: "count=exact",
-          },
-          signal: AbortSignal.timeout(8000),
-        },
-      );
-
-      if (!response.ok) {
-        throw new Error(`Supabase product listing failed: ${response.status}`);
-      }
-
-      const products = await response.json();
-
-      const contentRange = response.headers.get("content-range");
-
-      const countValue = contentRange?.split("/")[1];
-
-      const parsedCount = countValue ? Number(countValue) : NaN;
-
-      const total = Number.isFinite(parsedCount)
-        ? parsedCount
-        : products.length;
-
-      return res.json({
-        data: products,
-        pagination: {
-          page,
-          limit,
-          total,
-          totalPages: Math.ceil(total / limit),
-        },
-        searchProvider: "supabase",
-      });
-    }
-
-    // ------------------------------------------------------
-    // 12.4 Algolia typo-tolerant search
-    // ------------------------------------------------------
-
-    // The assignment currently has a small catalog.
-    // Retrieve up to 1000 matches before applying
-    // price/name sorting and pagination.
-    //
-    // A larger catalog should use Algolia replicas
-    // for globally consistent sorting.
-
-    const searchParams = {
-      query: q,
-      hitsPerPage: 1000,
-      typoTolerance: true,
-      attributesToRetrieve: [
-        "objectID",
-        "name",
-        "description",
-        "price",
-        "stock",
-        "category",
-        "image_url",
-      ],
-    };
-
-    if (category) {
-      searchParams.facetFilters = [`category:${category}`];
-    }
-
-    const result = await algolia.searchSingleIndex({
-      indexName: ALGOLIA_INDEX_NAME,
-      searchParams,
-    });
-
-    const products = (result.hits ?? []).map((hit) => ({
-      id: hit.objectID,
-      name: hit.name,
-      description: hit.description ?? "",
-      price: Number(hit.price),
-      stock: Number(hit.stock),
-      category: hit.category ?? "",
-      image_url: hit.image_url ?? "",
-    }));
-
-    const sortedProducts = sortAlgoliaProducts(products, sort);
-
-    const total = sortedProducts.length;
-
-    const start = (page - 1) * limit;
-
-    const paginatedProducts = sortedProducts.slice(start, start + limit);
-
-    return res.json({
-      data: paginatedProducts,
-      pagination: {
-        page,
-        limit,
-        total,
-        totalPages: Math.ceil(total / limit),
-      },
-      searchProvider: "algolia",
-    });
-  } catch (error) {
-    console.error("Product search failed:", error);
-
-    return res.status(502).json({
-      error: "Could not load products",
-    });
-  }
-});
+    algoliaIndexName: ALGOLIA_INDEX_NAME,
+  }),
+);
 
 // ============================================================
-// 13. ADMIN AUTHENTICATION
+// 14. ADMIN CATALOG AND PRODUCTS
 // ============================================================
 
-// Requires a valid Supabase user token.
-// Only users with the "admin" role may import products.
+// Category and collection management.
 
-async function requireAdmin(req, res, next) {
-  const authorization = req.headers.authorization ?? "";
+app.use(
+  "/api",
+  createAdminCatalogRouter({
+    paymentDb,
 
-  const match = authorization.match(/^Bearer\s+(.+)$/i);
+    requireAdmin,
+  }),
+);
 
-  if (!match) {
-    return res.status(401).json({
-      error: "Authentication required",
-    });
-  }
+// Product administration and publication management.
 
-  try {
-    const userResponse = await fetch(`${SUPABASE_URL}/auth/v1/user`, {
-      headers: {
-        apikey: SUPABASE_PUBLISHABLE_KEY,
-        Authorization: `Bearer ${match[1]}`,
-      },
-      signal: AbortSignal.timeout(8000),
-    });
+app.use(
+  "/api",
+  createAdminProductRouter({
+    paymentDb,
 
-    if (!userResponse.ok) {
-      return res.status(401).json({
-        error: "Invalid or expired access token",
-      });
-    }
+    requireAdmin,
 
-    const user = await userResponse.json();
+    syncProduct,
+  }),
+);
 
-    if (!user.id) {
-      return res.status(401).json({
-        error: "Invalid user",
-      });
-    }
-
-    const params = new URLSearchParams({
-      select: "role",
-      id: `eq.${user.id}`,
-      limit: "1",
-    });
-
-    const profiles = await paymentDb(`/rest/v1/profiles?${params}`);
-
-    if (profiles[0]?.role !== "admin") {
-      return res.status(403).json({
-        error: "Administrator access required",
-      });
-    }
-
-    req.adminUserId = user.id;
-
-    next();
-  } catch (error) {
-    console.error("Admin authentication failed:", error);
-
-    return res.status(502).json({
-      error: "Could not verify administrator access",
-    });
-  }
-}
 // ============================================================
-// SUPPLIER API IMPORT - LABB 1
+// 15. CUSTOMER SUPPORT
 // ============================================================
 
-// Downloads supplier products directly from the external API.
-// Requires a valid Supabase administrator session.
-// Existing products are updated using their article numbers.
+// Administrator support management.
+
+app.use(
+  "/api",
+  createAdminSupportRouter({
+    paymentDb,
+
+    requireAdmin,
+  }),
+);
+
+// Public customer support with Turnstile, rate limiting,
+// request idempotency and optional customer authentication.
+
+app.use(
+  "/api",
+  createCustomerSupportRouter({
+    paymentDb,
+  }),
+);
+
+// ============================================================
+// 16. EXTERNAL INTEGRATIONS
+// ============================================================
+
+// Supplier imports require a valid GitHub administrator session.
 
 app.use(
   "/api/supplier",
   createSupplierRouter({
     requireAdmin,
+
     paymentDb,
   }),
 );
+
+// Algolia administration.
 
 app.use(
   "/api/algolia",
   createAlgoliaRouter({
     requireAdmin,
+
     paymentDb,
   }),
 );
+
+// Product image storage.
+
 app.use(
   "/api/product-images",
   createProductImageRouter({
     express,
+
     requireAdmin,
   }),
 );
+
 // ============================================================
-// 14. CSV PRODUCT IMPORT PARSER
+// 17. CSV PRODUCT IMPORT PARSER
 // ============================================================
 
 // Supports quoted fields and comma-separated values.
 
 function parseCsv(text) {
   const rows = [];
+
   let row = [];
   let field = "";
   let quoted = false;
@@ -637,7 +544,9 @@ function parseCsv(text) {
       field = "";
     } else if (char === "\n") {
       row.push(field.replace(/\r$/, ""));
+
       rows.push(row);
+
       row = [];
       field = "";
     } else {
@@ -651,6 +560,7 @@ function parseCsv(text) {
 
   if (field.length > 0 || row.length > 0) {
     row.push(field.replace(/\r$/, ""));
+
     rows.push(row);
   }
 
@@ -689,16 +599,8 @@ function parseCsv(text) {
 }
 
 // ============================================================
-// 15. XML PRODUCT IMPORT PARSER
+// 18. XML PRODUCT IMPORT PARSER
 // ============================================================
-
-// Expected structure:
-// <products>
-//   <product>
-//     <name>Example</name>
-//     ...
-//   </product>
-// </products>
 
 function parseXml(text) {
   const validation = XMLValidator.validate(text);
@@ -709,9 +611,13 @@ function parseXml(text) {
 
   const parser = new XMLParser({
     ignoreAttributes: false,
+
     attributeNamePrefix: "@_",
+
     parseTagValue: false,
+
     trimValues: true,
+
     processEntities: false,
   });
 
@@ -729,16 +635,15 @@ function parseXml(text) {
 }
 
 // ============================================================
-// 16. PRODUCT IMPORT - CSV AND XML
+// 19. PRODUCT IMPORT — CSV AND XML
 // ============================================================
-
-// Admin-only endpoint.
-// Valid products are inserted into Supabase.
 
 const upload = multer({
   storage: multer.memoryStorage(),
+
   limits: {
     fileSize: 1024 * 1024,
+
     files: 1,
   },
 });
@@ -764,19 +669,28 @@ function validateProduct(input) {
 
   return productSchema.safeParse({
     name: input.name,
+
     description: input.description ?? "",
+
     price: input.price,
+
     stock: input.stock,
+
     category: input.category,
+
     image_url: input.image_url ?? "",
   });
 }
 
 // POST /api/products/import
+
 app.post(
   "/api/products/import",
+
   requireAdmin,
+
   upload.single("file"),
+
   async (req, res) => {
     if (!req.file) {
       return res.status(400).json({
@@ -803,6 +717,7 @@ app.post(
     } catch (error) {
       return res.status(400).json({
         error: "Could not parse import file",
+
         details: error.message,
       });
     }
@@ -814,6 +729,7 @@ app.post(
     }
 
     const validProducts = [];
+
     const errors = [];
 
     records.forEach((record, index) => {
@@ -822,6 +738,7 @@ app.post(
       if (!result.success) {
         errors.push({
           row: index + 1,
+
           details: z.treeifyError(result.error),
         });
 
@@ -830,10 +747,15 @@ app.post(
 
       validProducts.push({
         name: result.data.name,
+
         description: result.data.description,
+
         price: result.data.price,
+
         stock: result.data.stock,
+
         category: result.data.category,
+
         image_url: result.data.image_url || "",
       });
     });
@@ -841,8 +763,11 @@ app.post(
     if (validProducts.length === 0) {
       return res.status(422).json({
         error: "No valid products found",
+
         imported: 0,
+
         rejected: errors.length,
+
         errors,
       });
     }
@@ -850,17 +775,23 @@ app.post(
     try {
       const inserted = await paymentDb("/rest/v1/products", {
         method: "POST",
+
         headers: {
           Prefer: "return=representation",
         },
+
         body: JSON.stringify(validProducts),
       });
 
       return res.status(201).json({
         message: "Product import completed",
+
         imported: inserted.length,
+
         rejected: errors.length,
+
         errors,
+
         products: inserted,
       });
     } catch (error) {
@@ -874,15 +805,18 @@ app.post(
 );
 
 // ============================================================
-// 17. SECURE CHECKOUT AND STRIPE PAYMENT STATUS
+// 20. SECURE CHECKOUT AND ORDER CONFIRMATION
 // ============================================================
 
 app.use(
   "/api",
   createStripeCheckoutRouter({
     stripe,
+
     paymentDb,
+
     optionalCustomer,
+
     frontendOrigin: FRONTEND_ORIGIN,
   }),
 );
@@ -891,7 +825,9 @@ app.use(
   "/api",
   createStripeCheckoutStatusRouter({
     stripe,
+
     paymentDb,
+
     optionalCustomer,
   }),
 );
@@ -900,6 +836,7 @@ app.use(
   "/api",
   createOrderConfirmationRouter({
     paymentDb,
+
     optionalCustomer,
   }),
 );
@@ -908,7 +845,9 @@ app.use(
   "/api",
   createCheckoutRecoveryRouter({
     stripe,
+
     paymentDb,
+
     optionalCustomer,
   }),
 );
@@ -930,7 +869,26 @@ app.use((error, _req, res, _next) => {
     });
   }
 
-  console.error(error);
+  // Preserve safe HTTP errors generated by body parsers.
+
+  if (error?.type === "entity.too.large") {
+    return res.status(413).json({
+      error: "Request body is too large",
+    });
+  }
+
+  if (error?.type === "encoding.unsupported") {
+    return res.status(415).json({
+      error: "Unsupported request encoding",
+    });
+  }
+
+  // Avoid logging raw webhook bodies, customer data,
+  // email authorization tokens or request credentials.
+
+  console.error("[API ERROR]", {
+    errorName: error instanceof Error ? error.name : "UnknownError",
+  });
 
   return res.status(500).json({
     error: "Unexpected server error",
@@ -941,10 +899,12 @@ app.use((error, _req, res, _next) => {
 // 22. SERVER STARTUP AND VERCEL EXPORT
 // ============================================================
 
-// Export the Express app for Vercel serverless deployment.
+// Export the Express app for serverless deployment.
+
 export default app;
 
 // Start a local HTTP server only outside Vercel.
+
 if (!process.env.VERCEL) {
   const server = app.listen(PORT, () => {
     console.log(`SururHome API running on http://localhost:${PORT}`);

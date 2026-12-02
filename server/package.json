@@ -13,16 +13,17 @@
     "start": "node src/index.js"
   },
   "dependencies": {
-    "@supabase/supabase-js": "^2.119.2",
-    "algoliasearch": "^5.65.0",
+    "@supabase/supabase-js": "^2.120.0",
+    "algoliasearch": "^5.65.1",
     "cors": "^2.8.6",
     "dotenv": "^18.0.10",
     "express": "^5.3.0",
     "fast-xml-parser": "^5.12.1",
     "helmet": "^8.3.0",
-    "jose": "^6.2.18",
+    "jose": "^6.2.19",
     "multer": "^2.5.0",
     "stripe": "^23.2.0",
+    "svix": "^2.11.2",
     "zod": "^4.6.7"
   }
 }
