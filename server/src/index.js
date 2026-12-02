@@ -13,6 +13,14 @@ import { z } from "zod";
 import Stripe from "stripe";
 import { algoliasearch } from "algoliasearch";
 
+import {
+  createCommerceService,
+  CommerceConfigurationError,
+  moneySchema,
+} from "./commerce/commerceService.js";
+
+import { createShippingService } from "./shipping/shippingService.js";
+
 import { createProductSearchRouter } from "./catalog/productSearchRoutes.js";
 import { createAdminCatalogRouter } from "./catalog/adminCatalogRoutes.js";
 import { createAdminProductRouter } from "./catalog/adminProductRoutes.js";
@@ -35,13 +43,6 @@ import { createProductImageRouter } from "./integrations/productImageRoutes.js";
 import { createSupplierRouter } from "./integrations/supplierRoutes.js";
 import { createAlgoliaRouter } from "./integrations/algoliaRoutes.js";
 import { syncProduct } from "./integrations/algoliaSync.js";
-
-import {
-  getServicePoints,
-  getEstimatedDelivery,
-  normalizePostalCode,
-  shippingConfig,
-} from "./shipping/shippingService.js";
 
 import googleAuthRoutes, {
   optionalCustomer,
@@ -79,20 +80,12 @@ const STRIPE_WEBHOOK_SECRET = process.env.STRIPE_WEBHOOK_SECRET;
 
 const ALGOLIA_APP_ID = process.env.ALGOLIA_APP_ID;
 
-// Prefer the dedicated search key when available.
-
 const ALGOLIA_API_KEY =
   process.env.ALGOLIA_SEARCH_API_KEY || process.env.ALGOLIA_WRITE_API_KEY;
 
 const ALGOLIA_INDEX_NAME = process.env.ALGOLIA_INDEX_NAME || "products";
 
 // Inbound support email configuration.
-//
-// Disabled by default until the production webhook
-// endpoint and signing secret are configured.
-//
-// When enabled, the inbound router validates all
-// required credentials and rejects invalid configuration.
 
 const supportInboundConfig = z
   .enum(["true", "false"])
@@ -146,9 +139,6 @@ app.use(
 
     credentials: true,
 
-    // Allow browser clients to read the server-provided
-    // waiting time after a rate-limited request.
-
     exposedHeaders: ["Retry-After"],
   }),
 );
@@ -158,7 +148,7 @@ app.use(
 // ============================================================
 
 // Uses the service-role key for trusted backend operations.
-// The service-role key must never be exposed to the frontend.
+// Never expose this key to the frontend.
 
 async function paymentDb(path, options = {}) {
   const headers = {
@@ -169,7 +159,7 @@ async function paymentDb(path, options = {}) {
     ...options.headers,
   };
 
-  // Legacy service_role keys are JWTs.
+  // Legacy service-role keys are JWTs.
   // Modern sb_secret_ keys must not be used as JWTs.
 
   if (!SUPABASE_SERVICE_ROLE_KEY.startsWith("sb_secret_")) {
@@ -195,9 +185,6 @@ async function paymentDb(path, options = {}) {
   }
 
   if (!response.ok) {
-    // Do not log full database responses.
-    // They may contain customer data or private email payloads.
-
     console.error("Supabase database error:", {
       status: response.status,
 
@@ -212,16 +199,32 @@ async function paymentDb(path, options = {}) {
 }
 
 // ============================================================
-// 7. RAW-BODY WEBHOOK ROUTES
+// 7. CENTRALIZED COMMERCE SERVICES
 // ============================================================
 
-// All signature-verified webhook routes must be registered
-// before express.json() consumes the original request body.
+// Currency, market and shipping configuration
+// are loaded from the commerce_settings table.
+
+const commerceService = createCommerceService({
+  paymentDb,
+});
+
+const shippingService = createShippingService({
+  paymentDb,
+});
+
+// ============================================================
+// 8. RAW-BODY WEBHOOK ROUTES
+// ============================================================
+
+// Signature-verified webhooks must be registered
+// before express.json() consumes the raw body.
 
 // Stripe payment webhook.
 
 app.use(
   "/api",
+
   createStripeWebhookRouter({
     stripe,
 
@@ -232,13 +235,11 @@ app.use(
 );
 
 // Resend inbound support webhook.
-//
-// The router is mounted only when explicitly enabled.
-// Its signature verification is never bypassed.
 
 if (SUPPORT_INBOUND_ENABLED) {
   app.use(
     "/api",
+
     createInboundSupportRouter({
       paymentDb,
     }),
@@ -250,10 +251,8 @@ if (SUPPORT_INBOUND_ENABLED) {
 }
 
 // ============================================================
-// 8. STANDARD JSON MIDDLEWARE
+// 9. STANDARD JSON MIDDLEWARE
 // ============================================================
-
-// Register the JSON parser only once, after raw-body webhooks.
 
 app.use(
   express.json({
@@ -262,7 +261,7 @@ app.use(
 );
 
 // ============================================================
-// 9. AUTHENTICATION
+// 10. AUTHENTICATION
 // ============================================================
 
 // Google customer authentication.
@@ -280,30 +279,33 @@ function requireAdmin(req, res, next) {
 }
 
 // ============================================================
-// 10. ORDER MANAGEMENT
+// 11. ORDER MANAGEMENT
 // ============================================================
 
-// GitHub administrator order management.
+// Administrator order management.
 
 app.use(
   "/api/admin",
+
   requireGithubAdmin,
+
   createAdminOrderRouter({
     paymentDb,
   }),
 );
 
-// Customer order history requires Google authentication.
+// Customer order history.
 
 app.use(
   "/api/customers",
+
   createCustomerOrderRouter({
     paymentDb,
   }),
 );
 
 // ============================================================
-// 11. HEALTH CHECK
+// 12. HEALTH CHECK
 // ============================================================
 
 app.get("/api/health", (_req, res) => {
@@ -315,90 +317,125 @@ app.get("/api/health", (_req, res) => {
 });
 
 // ============================================================
-// 12. SHIPPING API
+// 13. PUBLIC COMMERCE CONFIGURATION
 // ============================================================
 
-// The current adapter is a PostNord mock.
-// Real PostNord API credentials are not configured yet.
+// GET /api/commerce/settings
+//
+// Returns public market configuration.
+// No credentials or private database information
+// are included in the response.
 
-const shippingPostalCodeSchema = z.object({
-  postalCode: z.string().trim().min(1).max(10),
-});
+app.get(
+  "/api/commerce/settings",
 
-// GET /api/shipping/options?postalCode=11122
+  async (_req, res) => {
+    res.setHeader("Cache-Control", "no-store");
 
-app.get("/api/shipping/options", async (req, res) => {
-  const parsed = shippingPostalCodeSchema.safeParse(req.query);
+    try {
+      const settings = await commerceService.getPublicSettings();
 
-  if (!parsed.success) {
-    return res.status(400).json({
-      error: "Invalid shipping request",
-    });
-  }
+      return res.json(settings);
+    } catch (error) {
+      console.error("[COMMERCE] Configuration unavailable", {
+        errorName: error instanceof Error ? error.name : "UnknownError",
+      });
 
-  try {
-    const postalCode = normalizePostalCode(parsed.data.postalCode);
+      return res.status(503).json({
+        code: "COMMERCE_UNAVAILABLE",
 
-    const [servicePoints, estimatedDelivery] = await Promise.all([
-      getServicePoints(postalCode),
+        error: "No se ha podido cargar la configuración de la tienda.",
+      });
+    }
+  },
+);
 
-      getEstimatedDelivery(postalCode),
-    ]);
+// ============================================================
+// 14. SHIPPING API
+// ============================================================
 
-    return res.json({
-      provider: shippingConfig.provider,
+// Shipping prices and currency are controlled
+// by the centralized commerce configuration.
+//
+// The current shipping provider remains simulated.
+// Real carrier integration is required before launch.
+//
+// Spain is the initial enabled shipping market.
+// Additional European destinations will be introduced
+// through the shipping service in Phase 5.
 
-      postalCode,
+const shippingPostalCodeSchema = z
+  .object({
+    postalCode: z.string().trim().min(1).max(10),
+  })
+  .strict();
 
-      methods: [
-        {
-          id: "pickup",
+// GET /api/shipping/options?postalCode=12593
 
-          name: "Hämta hos ombud",
+app.get(
+  "/api/shipping/options",
 
-          price: shippingConfig.prices.pickup,
-        },
-        {
-          id: "home",
+  async (req, res) => {
+    res.setHeader("Cache-Control", "no-store");
 
-          name: "Hemleverans",
+    const parsed = shippingPostalCodeSchema.safeParse(req.query);
 
-          price: shippingConfig.prices.home,
-        },
-      ],
-
-      freeShippingThreshold: shippingConfig.freeShippingThreshold,
-
-      servicePoints,
-
-      estimatedDelivery,
-
-      isMock: true,
-    });
-  } catch (error) {
-    if (error instanceof z.ZodError) {
+    if (!parsed.success) {
       return res.status(400).json({
-        error: "Invalid Swedish postal code",
+        code: "INVALID_SHIPPING_REQUEST",
+
+        error: "Introduce un código postal válido.",
       });
     }
 
-    console.error("Shipping options failed:", error);
+    try {
+      const options = await shippingService.getShippingOptions(
+        parsed.data.postalCode,
+      );
 
-    return res.status(502).json({
-      error: "Could not load shipping options",
-    });
-  }
-});
+      return res.json(options);
+    } catch (error) {
+      if (error instanceof z.ZodError) {
+        return res.status(400).json({
+          code: "INVALID_POSTAL_CODE",
+
+          error: "El código postal no es válido para el mercado actual.",
+        });
+      }
+
+      if (error instanceof CommerceConfigurationError) {
+        console.error("[SHIPPING] Commerce configuration unavailable");
+
+        return res.status(503).json({
+          code: "COMMERCE_UNAVAILABLE",
+
+          error: "Las opciones de envío no están disponibles temporalmente.",
+        });
+      }
+
+      console.error("[SHIPPING] Unable to load shipping options", {
+        errorName: error instanceof Error ? error.name : "UnknownError",
+      });
+
+      return res.status(502).json({
+        code: "SHIPPING_UNAVAILABLE",
+
+        error: "No se han podido cargar las opciones de envío.",
+      });
+    }
+  },
+);
 
 // ============================================================
-// 13. PRODUCT SEARCH
+// 15. PRODUCT SEARCH
 // ============================================================
 
-// Supabase is authoritative for public product availability.
+// Supabase is authoritative for public availability.
 // Algolia provides typo-tolerant search.
 
 app.use(
   "/api",
+
   createProductSearchRouter({
     supabaseUrl: SUPABASE_URL,
 
@@ -411,13 +448,14 @@ app.use(
 );
 
 // ============================================================
-// 14. ADMIN CATALOG AND PRODUCTS
+// 16. ADMIN CATALOG AND PRODUCTS
 // ============================================================
 
 // Category and collection management.
 
 app.use(
   "/api",
+
   createAdminCatalogRouter({
     paymentDb,
 
@@ -425,10 +463,11 @@ app.use(
   }),
 );
 
-// Product administration and publication management.
+// Product administration.
 
 app.use(
   "/api",
+
   createAdminProductRouter({
     paymentDb,
 
@@ -439,13 +478,14 @@ app.use(
 );
 
 // ============================================================
-// 15. CUSTOMER SUPPORT
+// 17. CUSTOMER SUPPORT
 // ============================================================
 
 // Administrator support management.
 
 app.use(
   "/api",
+
   createAdminSupportRouter({
     paymentDb,
 
@@ -453,24 +493,26 @@ app.use(
   }),
 );
 
-// Public customer support with Turnstile, rate limiting,
-// request idempotency and optional customer authentication.
+// Public support with Turnstile, rate limiting,
+// request idempotency and optional authentication.
 
 app.use(
   "/api",
+
   createCustomerSupportRouter({
     paymentDb,
   }),
 );
 
 // ============================================================
-// 16. EXTERNAL INTEGRATIONS
+// 18. EXTERNAL INTEGRATIONS
 // ============================================================
 
-// Supplier imports require a valid GitHub administrator session.
+// Supplier imports.
 
 app.use(
   "/api/supplier",
+
   createSupplierRouter({
     requireAdmin,
 
@@ -482,6 +524,7 @@ app.use(
 
 app.use(
   "/api/algolia",
+
   createAlgoliaRouter({
     requireAdmin,
 
@@ -493,6 +536,7 @@ app.use(
 
 app.use(
   "/api/product-images",
+
   createProductImageRouter({
     express,
 
@@ -501,19 +545,68 @@ app.use(
 );
 
 // ============================================================
-// 17. CSV PRODUCT IMPORT PARSER
+// 19. CSV PRODUCT IMPORT PARSER
 // ============================================================
 
-// Supports quoted fields and comma-separated values.
+// Supports standard comma-separated CSV files
+// and semicolon-separated European CSV files.
+//
+// Quoted fields and multiline descriptions are supported.
+
+function detectCsvDelimiter(input) {
+  let quoted = false;
+
+  let commas = 0;
+
+  let semicolons = 0;
+
+  for (let i = 0; i < input.length; i++) {
+    const char = input[i];
+
+    if (char === '"') {
+      if (quoted && input[i + 1] === '"') {
+        i++;
+      } else {
+        quoted = !quoted;
+      }
+
+      continue;
+    }
+
+    if (quoted) {
+      continue;
+    }
+
+    if (char === "\n") {
+      break;
+    }
+
+    if (char === ",") {
+      commas++;
+    }
+
+    if (char === ";") {
+      semicolons++;
+    }
+  }
+
+  return semicolons > commas ? ";" : ",";
+}
 
 function parseCsv(text) {
   const rows = [];
 
   let row = [];
+
   let field = "";
+
   let quoted = false;
 
+  let closedQuote = false;
+
   const input = text.replace(/^\uFEFF/, "");
+
+  const delimiter = detectCsvDelimiter(input);
 
   for (let i = 0; i < input.length; i++) {
     const char = input[i];
@@ -522,9 +615,12 @@ function parseCsv(text) {
       if (char === '"') {
         if (input[i + 1] === '"') {
           field += '"';
+
           i++;
         } else {
           quoted = false;
+
+          closedQuote = true;
         }
       } else {
         field += char;
@@ -533,32 +629,44 @@ function parseCsv(text) {
       continue;
     }
 
+    if (closedQuote && char !== delimiter && char !== "\n" && char !== "\r") {
+      throw new Error(
+        "Contenido no válido después de un campo entre comillas.",
+      );
+    }
+
     if (char === '"') {
-      if (field.length > 0) {
-        throw new Error("Invalid CSV quoting");
+      if (field.length > 0 || closedQuote) {
+        throw new Error("Formato de comillas CSV no válido.");
       }
 
       quoted = true;
-    } else if (char === ",") {
+    } else if (char === delimiter) {
       row.push(field);
+
       field = "";
+
+      closedQuote = false;
     } else if (char === "\n") {
       row.push(field.replace(/\r$/, ""));
 
       rows.push(row);
 
       row = [];
+
       field = "";
+
+      closedQuote = false;
     } else {
       field += char;
     }
   }
 
   if (quoted) {
-    throw new Error("Unclosed quoted CSV field");
+    throw new Error("El archivo CSV contiene un campo sin cerrar.");
   }
 
-  if (field.length > 0 || row.length > 0) {
+  if (field.length > 0 || row.length > 0 || closedQuote) {
     row.push(field.replace(/\r$/, ""));
 
     rows.push(row);
@@ -569,7 +677,7 @@ function parseCsv(text) {
   );
 
   if (nonEmptyRows.length < 2) {
-    throw new Error("CSV must contain headers and products");
+    throw new Error("El archivo CSV debe contener encabezados y productos.");
   }
 
   const headers = nonEmptyRows[0].map((value) => value.trim());
@@ -581,7 +689,7 @@ function parseCsv(text) {
     requiredHeaders.some((header) => !headers.includes(header))
   ) {
     throw new Error(
-      "CSV headers must include name,description,price,stock,category",
+      "El archivo CSV debe incluir name, description, price, stock y category.",
     );
   }
 
@@ -599,14 +707,21 @@ function parseCsv(text) {
 }
 
 // ============================================================
-// 18. XML PRODUCT IMPORT PARSER
+// 20. XML PRODUCT IMPORT PARSER
 // ============================================================
 
 function parseXml(text) {
+  // Imported product catalogs do not require
+  // document type declarations or custom entities.
+
+  if (/<!DOCTYPE|<!ENTITY/i.test(text)) {
+    throw new Error("No se permiten declaraciones DOCTYPE o ENTITY.");
+  }
+
   const validation = XMLValidator.validate(text);
 
   if (validation !== true) {
-    throw new Error("Invalid XML document");
+    throw new Error("El documento XML no es válido.");
   }
 
   const parser = new XMLParser({
@@ -624,9 +739,7 @@ function parseXml(text) {
   const parsed = parser.parse(text);
 
   if (!parsed?.products || parsed.products.product === undefined) {
-    throw new Error(
-      "XML must contain <products><product>...</product></products>",
-    );
+    throw new Error("El archivo XML debe contener products y product.");
   }
 
   const products = parsed.products.product;
@@ -635,7 +748,7 @@ function parseXml(text) {
 }
 
 // ============================================================
-// 19. PRODUCT IMPORT — CSV AND XML
+// 21. PRODUCT IMPORT — CSV AND XML
 // ============================================================
 
 const upload = multer({
@@ -645,25 +758,133 @@ const upload = multer({
     fileSize: 1024 * 1024,
 
     files: 1,
+
+    fields: 5,
+
+    fieldSize: 1024,
+
+    parts: 6,
   },
 });
+
+// ------------------------------------------------------------
+// 21.1. IMPORT CONFIGURATION
+// ------------------------------------------------------------
+
+const IMPORT_CURRENCY = "EUR";
+
+const MAX_IMPORT_PRODUCTS = 500;
+
+// ------------------------------------------------------------
+// 21.2. MONETARY VALIDATION
+// ------------------------------------------------------------
+
+// Accepts decimal points and European decimal commas.
+//
+// Examples:
+// 19.95
+// 19,95
+// 20
+//
+// Rejects empty values, scientific notation,
+// negative values and excessive decimal precision.
+
+const importPriceSchema = z.preprocess(
+  (value) => {
+    if (typeof value !== "string") {
+      return value;
+    }
+
+    const normalized = value.trim();
+
+    if (!/^\d+(?:[.,]\d{1,2})?$/.test(normalized)) {
+      return value;
+    }
+
+    return Number(normalized.replace(",", "."));
+  },
+
+  moneySchema.refine(
+    (value) => value > 0,
+
+    "El precio debe ser superior a cero.",
+  ),
+);
+
+const importStockSchema = z.preprocess(
+  (value) => {
+    if (typeof value !== "string") {
+      return value;
+    }
+
+    const normalized = value.trim();
+
+    if (!/^\d+$/.test(normalized)) {
+      return value;
+    }
+
+    return Number(normalized);
+  },
+
+  z.number().int().min(0).max(1_000_000),
+);
+
+// ------------------------------------------------------------
+// 21.3. CURRENCY VALIDATION
+// ------------------------------------------------------------
+
+// Currency may be omitted in a manually prepared file.
+// In that case the import contract is EUR.
+//
+// Explicit non-EUR currencies are rejected.
+
+const importCurrencySchema = z.preprocess(
+  (value) => {
+    if (typeof value === "string") {
+      return value.trim().toUpperCase();
+    }
+
+    return value;
+  },
+
+  z.literal(IMPORT_CURRENCY),
+);
+
+// ------------------------------------------------------------
+// 21.4. PRODUCT VALIDATION
+// ------------------------------------------------------------
 
 const productSchema = z.object({
   name: z.string().trim().min(1).max(200),
 
   description: z.string().trim().max(5000),
 
-  price: z.coerce.number().finite().min(0).max(99999999.99),
+  price: importPriceSchema,
 
-  stock: z.coerce.number().int().min(0),
+  currency: importCurrencySchema,
+
+  stock: importStockSchema,
 
   category: z.string().trim().min(1).max(100),
 
-  image_url: z.union([z.url().max(2048), z.literal("")]).optional(),
+  image_url: z.union([
+    z
+      .url({
+        protocol: /^https$/,
+      })
+      .max(2048),
+
+    z.literal(""),
+  ]),
 });
 
 function validateProduct(input) {
-  if (!input || typeof input !== "object" || Array.isArray(input)) {
+  if (
+    !input ||
+    typeof input !== "object" ||
+    Array.isArray(input) ||
+    input.__invalidCsv
+  ) {
     return productSchema.safeParse({});
   }
 
@@ -674,6 +895,8 @@ function validateProduct(input) {
 
     price: input.price,
 
+    currency: input.currency ?? input["@_currency"] ?? IMPORT_CURRENCY,
+
     stock: input.stock,
 
     category: input.category,
@@ -682,7 +905,28 @@ function validateProduct(input) {
   });
 }
 
+// ------------------------------------------------------------
+// 21.5. DATABASE RESPONSE VALIDATION
+// ------------------------------------------------------------
+
+const importedProductSchema = z.object({
+  id: z.uuid(),
+
+  currency: z.literal(IMPORT_CURRENCY),
+
+  publication_status: z.literal("draft"),
+});
+
+// ------------------------------------------------------------
+// 21.6. PRODUCT IMPORT ENDPOINT
+// ------------------------------------------------------------
+
 // POST /api/products/import
+//
+// Requires a valid GitHub administrator session.
+//
+// All imported products remain drafts until reviewed
+// and published through the administration interface.
 
 app.post(
   "/api/products/import",
@@ -692,9 +936,17 @@ app.post(
   upload.single("file"),
 
   async (req, res) => {
+    res.setHeader("Cache-Control", "no-store, private, max-age=0");
+
+    // --------------------------------------------------------
+    // A. Validate uploaded file
+    // --------------------------------------------------------
+
     if (!req.file) {
       return res.status(400).json({
-        error: "Upload a CSV or XML file using the field name 'file'",
+        code: "IMPORT_FILE_REQUIRED",
+
+        error: "Sube un archivo CSV o XML utilizando el campo file.",
       });
     }
 
@@ -702,31 +954,82 @@ app.post(
 
     if (!filename.endsWith(".csv") && !filename.endsWith(".xml")) {
       return res.status(400).json({
-        error: "Only CSV and XML files are supported",
+        code: "INVALID_IMPORT_FORMAT",
+
+        error: "Solo se admiten archivos CSV y XML.",
       });
     }
+
+    // --------------------------------------------------------
+    // B. Verify store configuration
+    // --------------------------------------------------------
+
+    const settings = await commerceService.getSettings();
+
+    if (settings.currency !== IMPORT_CURRENCY) {
+      return res.status(503).json({
+        code: "IMPORT_CURRENCY_CONFIGURATION_ERROR",
+
+        error:
+          "La tienda debe estar configurada en EUR para importar productos.",
+      });
+    }
+
+    // --------------------------------------------------------
+    // C. Validate optional import currency declaration
+    // --------------------------------------------------------
+
+    const declaredCurrency = importCurrencySchema.safeParse(
+      req.body?.currency ?? IMPORT_CURRENCY,
+    );
+
+    if (!declaredCurrency.success) {
+      return res.status(422).json({
+        code: "UNSUPPORTED_IMPORT_CURRENCY",
+
+        error: "Solo se pueden importar productos con precios en EUR.",
+      });
+    }
+
+    // --------------------------------------------------------
+    // D. Parse uploaded file
+    // --------------------------------------------------------
 
     let records;
 
     try {
-      const content = req.file.buffer.toString("utf8");
+      const content = new TextDecoder(
+        "utf-8",
+
+        {
+          fatal: true,
+        },
+      ).decode(req.file.buffer);
 
       records = filename.endsWith(".csv")
         ? parseCsv(content)
         : parseXml(content);
     } catch (error) {
       return res.status(400).json({
-        error: "Could not parse import file",
+        code: "IMPORT_PARSE_FAILED",
 
-        details: error.message,
+        error: "No se ha podido leer el archivo de importación.",
+
+        details: error instanceof Error ? error.message : "Formato no válido.",
       });
     }
 
-    if (records.length === 0 || records.length > 500) {
+    if (records.length === 0 || records.length > MAX_IMPORT_PRODUCTS) {
       return res.status(400).json({
-        error: "Import must contain between 1 and 500 products",
+        code: "INVALID_IMPORT_SIZE",
+
+        error: `La importación debe contener entre 1 y ${MAX_IMPORT_PRODUCTS} productos.`,
       });
     }
+
+    // --------------------------------------------------------
+    // E. Validate imported products
+    // --------------------------------------------------------
 
     const validProducts = [];
 
@@ -752,17 +1055,30 @@ app.post(
 
         price: result.data.price,
 
+        currency: IMPORT_CURRENCY,
+
         stock: result.data.stock,
 
         category: result.data.category,
 
-        image_url: result.data.image_url || "",
+        image_url: result.data.image_url,
+
+        // Imported products must be reviewed before
+        // they become available to customers.
+
+        publication_status: "draft",
+
+        published_at: null,
       });
     });
 
     if (validProducts.length === 0) {
       return res.status(422).json({
-        error: "No valid products found",
+        code: "NO_VALID_IMPORT_PRODUCTS",
+
+        error: "No se han encontrado productos válidos.",
+
+        currency: IMPORT_CURRENCY,
 
         imported: 0,
 
@@ -772,19 +1088,57 @@ app.post(
       });
     }
 
+    // --------------------------------------------------------
+    // F. Save validated products
+    // --------------------------------------------------------
+
     try {
-      const inserted = await paymentDb("/rest/v1/products", {
-        method: "POST",
+      const inserted = await paymentDb(
+        "/rest/v1/products",
 
-        headers: {
-          Prefer: "return=representation",
+        {
+          method: "POST",
+
+          headers: {
+            Prefer: "return=representation",
+          },
+
+          body: JSON.stringify(validProducts),
         },
+      );
 
-        body: JSON.stringify(validProducts),
-      });
+      const validatedResponse = z
+        .array(importedProductSchema)
+        .safeParse(inserted);
+
+      if (
+        !validatedResponse.success ||
+        validatedResponse.data.length !== validProducts.length
+      ) {
+        console.error("[IMPORT] Unexpected database response");
+
+        return res.status(502).json({
+          code: "IMPORT_VERIFICATION_FAILED",
+
+          error:
+            "No se ha podido verificar la importación. Revisa el catálogo antes de volver a intentarlo.",
+        });
+      }
+
+      // Draft products are intentionally not added
+      // to the public Algolia search index.
+      //
+      // The admin publication endpoint will synchronize
+      // them when they become active.
 
       return res.status(201).json({
-        message: "Product import completed",
+        message: "Productos importados correctamente como borradores.",
+
+        currency: IMPORT_CURRENCY,
+
+        publicationStatus: "draft",
+
+        received: records.length,
 
         imported: inserted.length,
 
@@ -795,21 +1149,26 @@ app.post(
         products: inserted,
       });
     } catch (error) {
-      console.error("Product import failed:", error);
+      console.error("[IMPORT] Product import failed", {
+        errorName: error instanceof Error ? error.name : "UnknownError",
+      });
 
       return res.status(502).json({
-        error: "Could not save imported products",
+        code: "PRODUCT_IMPORT_FAILED",
+
+        error: "No se han podido guardar los productos importados.",
       });
     }
   },
 );
 
 // ============================================================
-// 20. SECURE CHECKOUT AND ORDER CONFIRMATION
+// 22. SECURE CHECKOUT AND ORDER CONFIRMATION
 // ============================================================
 
 app.use(
   "/api",
+
   createStripeCheckoutRouter({
     stripe,
 
@@ -823,6 +1182,7 @@ app.use(
 
 app.use(
   "/api",
+
   createStripeCheckoutStatusRouter({
     stripe,
 
@@ -834,6 +1194,7 @@ app.use(
 
 app.use(
   "/api",
+
   createOrderConfirmationRouter({
     paymentDb,
 
@@ -843,6 +1204,7 @@ app.use(
 
 app.use(
   "/api",
+
   createCheckoutRecoveryRouter({
     stripe,
 
@@ -853,57 +1215,78 @@ app.use(
 );
 
 // ============================================================
-// 21. GLOBAL ERROR HANDLER
+// 23. GLOBAL ERROR HANDLER
 // ============================================================
 
-app.use((error, _req, res, _next) => {
+app.use((error, _req, res, next) => {
+  if (res.headersSent) {
+    return next(error);
+  }
+
   if (error instanceof multer.MulterError) {
+    if (error.code === "LIMIT_FILE_SIZE") {
+      return res.status(413).json({
+        code: "IMPORT_FILE_TOO_LARGE",
+
+        error: "El archivo no puede superar 1 MB.",
+      });
+    }
+
     return res.status(400).json({
-      error: error.message,
+      code: "INVALID_FILE_UPLOAD",
+
+      error: "El archivo o los campos enviados no son válidos.",
     });
   }
 
   if (error instanceof SyntaxError && "body" in error) {
     return res.status(400).json({
-      error: "Invalid JSON request body",
+      code: "INVALID_JSON",
+
+      error: "El contenido JSON de la solicitud no es válido.",
     });
   }
 
-  // Preserve safe HTTP errors generated by body parsers.
-
   if (error?.type === "entity.too.large") {
     return res.status(413).json({
-      error: "Request body is too large",
+      code: "REQUEST_TOO_LARGE",
+
+      error: "La solicitud supera el tamaño permitido.",
     });
   }
 
   if (error?.type === "encoding.unsupported") {
     return res.status(415).json({
-      error: "Unsupported request encoding",
+      code: "UNSUPPORTED_ENCODING",
+
+      error: "La codificación de la solicitud no es compatible.",
     });
   }
 
-  // Avoid logging raw webhook bodies, customer data,
-  // email authorization tokens or request credentials.
+  if (error instanceof CommerceConfigurationError) {
+    return res.status(503).json({
+      code: "COMMERCE_UNAVAILABLE",
+
+      error: "La tienda no está disponible temporalmente.",
+    });
+  }
 
   console.error("[API ERROR]", {
     errorName: error instanceof Error ? error.name : "UnknownError",
   });
 
   return res.status(500).json({
-    error: "Unexpected server error",
+    code: "INTERNAL_SERVER_ERROR",
+
+    error: "Se ha producido un error inesperado.",
   });
 });
 
 // ============================================================
-// 22. SERVER STARTUP AND VERCEL EXPORT
+// 24. SERVER STARTUP AND VERCEL EXPORT
 // ============================================================
 
-// Export the Express app for serverless deployment.
-
 export default app;
-
-// Start a local HTTP server only outside Vercel.
 
 if (!process.env.VERCEL) {
   const server = app.listen(PORT, () => {

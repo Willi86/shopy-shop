@@ -1,11 +1,18 @@
 import { Router } from "express";
 import { z } from "zod";
 
+import {
+  createCommerceService,
+  CommerceConfigurationError,
+  currencySchema,
+  moneySchema,
+} from "../commerce/commerceService.js";
+
 // ============================================================
-// VALIDATION
+// 1. VALIDATION
 // ============================================================
 
-const uuidSchema = z.string().uuid();
+const uuidSchema = z.uuid();
 
 const publicationSchema = z.enum(["draft", "active", "archived"]);
 
@@ -14,7 +21,9 @@ const productSchema = z.strictObject({
 
   description: z.string().trim().max(20000),
 
-  price: z.number().finite().min(0).max(99999999.99),
+  price: moneySchema,
+
+  currency: currencySchema,
 
   stock: z.number().int().min(0).max(1000000),
 
@@ -29,15 +38,32 @@ const productSchema = z.strictObject({
 });
 
 const createProductSchema = productSchema.extend({
+  currency: currencySchema.optional(),
+
   categoryId: productSchema.shape.categoryId.default(null),
+
   articleNumber: productSchema.shape.articleNumber.default(null),
+
   imageUrl: productSchema.shape.imageUrl.default(null),
 });
 
 const updateProductSchema = productSchema
   .partial()
-  .refine((value) => Object.keys(value).length > 0, {
-    message: "No se han proporcionado cambios.",
+  .superRefine((value, context) => {
+    if (Object.keys(value).length === 0) {
+      context.addIssue({
+        code: "custom",
+        message: "No se han proporcionado cambios.",
+      });
+    }
+
+    if (value.currency !== undefined && value.price === undefined) {
+      context.addIssue({
+        code: "custom",
+        path: ["price"],
+        message: "Debes indicar el precio al cambiar la moneda.",
+      });
+    }
   });
 
 const updatePublicationSchema = z.strictObject({
@@ -59,10 +85,12 @@ const listProductsSchema = z.strictObject({
   publicationStatus: publicationSchema.optional(),
 
   categoryId: uuidSchema.optional(),
+
+  currency: currencySchema.optional(),
 });
 
 // ============================================================
-// DATABASE CONFIGURATION
+// 2. DATABASE CONFIGURATION
 // ============================================================
 
 const PRODUCT_COLUMNS = [
@@ -70,6 +98,7 @@ const PRODUCT_COLUMNS = [
   "name",
   "description",
   "price",
+  "currency",
   "stock",
   "category",
   "category_id",
@@ -93,7 +122,7 @@ class ApiError extends Error {
 }
 
 // ============================================================
-// RESPONSE MAPPING
+// 3. RESPONSE MAPPING
 // ============================================================
 
 function mapProduct(row) {
@@ -104,7 +133,9 @@ function mapProduct(row) {
 
     description: row.description ?? "",
 
-    price: Number(row.price),
+    price: moneySchema.parse(Number(row.price)),
+
+    currency: currencySchema.parse(row.currency),
 
     stock: row.stock,
 
@@ -130,8 +161,8 @@ function mapProduct(row) {
   };
 }
 
-function preventCaching(req, res, next) {
-  res.setHeader("Cache-Control", "no-store");
+function preventCaching(_req, res, next) {
+  res.setHeader("Cache-Control", "no-store, private, max-age=0");
 
   next();
 }
@@ -154,23 +185,34 @@ function handleError(res, error, operation) {
   if (error instanceof ApiError) {
     return res.status(error.status).json({
       error: error.message,
+
       code: error.code,
+    });
+  }
+
+  if (error instanceof CommerceConfigurationError) {
+    return res.status(503).json({
+      error: "La configuración de la tienda no está disponible.",
+
+      code: "COMMERCE_CONFIGURATION_UNAVAILABLE",
     });
   }
 
   console.error("[AdminProducts]", {
     operation,
+
     errorName: error?.name ?? "UnknownError",
   });
 
   return res.status(502).json({
     error: "No se ha podido completar la operación.",
+
     code: "PRODUCT_SERVICE_UNAVAILABLE",
   });
 }
 
 // ============================================================
-// ROUTER
+// 4. ADMIN PRODUCT ROUTER
 // ============================================================
 
 export function createAdminProductRouter({
@@ -188,16 +230,22 @@ export function createAdminProductRouter({
 
   const router = Router();
 
+  const commerce = createCommerceService({
+    paymentDb,
+  });
+
   router.use("/admin/products", preventCaching, requireAdmin);
 
   // ==========================================================
-  // DATABASE HELPERS
+  // 5. DATABASE HELPERS
   // ==========================================================
 
   async function getProduct(productId) {
     const params = new URLSearchParams({
       select: PRODUCT_COLUMNS,
+
       id: `eq.${productId}`,
+
       limit: "1",
     });
 
@@ -219,7 +267,9 @@ export function createAdminProductRouter({
 
     const params = new URLSearchParams({
       select: "id,name,is_active",
+
       id: `eq.${categoryId}`,
+
       limit: "1",
     });
 
@@ -245,7 +295,9 @@ export function createAdminProductRouter({
 
     const params = new URLSearchParams({
       select: "id",
+
       article_number: `eq.${articleNumber}`,
+
       limit: "1",
     });
 
@@ -267,6 +319,7 @@ export function createAdminProductRouter({
   async function updateProduct(productId, payload) {
     const params = new URLSearchParams({
       id: `eq.${productId}`,
+
       select: "id",
     });
 
@@ -279,6 +332,7 @@ export function createAdminProductRouter({
 
       body: JSON.stringify({
         ...payload,
+
         updated_at: new Date().toISOString(),
       }),
     });
@@ -296,11 +350,13 @@ export function createAdminProductRouter({
 
       return {
         status: "synced",
+
         warning: null,
       };
     } catch (error) {
       console.error("[AdminProducts] Search sync failed", {
         productId,
+
         errorName: error?.name ?? "UnknownError",
       });
 
@@ -313,7 +369,11 @@ export function createAdminProductRouter({
     }
   }
 
-  function ensurePublishable(category) {
+  // ==========================================================
+  // 6. PUBLICATION VALIDATION
+  // ==========================================================
+
+  async function ensurePublishable({ category, currency, price }) {
     if (!category || !category.is_active) {
       throw new ApiError(
         409,
@@ -321,10 +381,30 @@ export function createAdminProductRouter({
         "Selecciona una categoría activa antes de publicar el producto.",
       );
     }
+
+    const settings = await commerce.getSettings();
+
+    if (currency !== settings.currency) {
+      throw new ApiError(
+        409,
+        "PRODUCT_CURRENCY_MISMATCH",
+        `El producto debe utilizar la moneda de la tienda: ${settings.currency}.`,
+      );
+    }
+
+    const parsedPrice = moneySchema.safeParse(Number(price));
+
+    if (!parsedPrice.success || parsedPrice.data <= 0) {
+      throw new ApiError(
+        409,
+        "INVALID_PUBLICATION_PRICE",
+        "El producto debe tener un precio válido superior a cero.",
+      );
+    }
   }
 
   // ==========================================================
-  // GET /admin/products
+  // 7. GET /admin/products
   // ==========================================================
 
   router.get("/admin/products", async (req, res) => {
@@ -351,7 +431,15 @@ export function createAdminProductRouter({
         params.set("category_id", `eq.${input.categoryId}`);
       }
 
+      if (input.currency) {
+        params.set("currency", `eq.${input.currency}`);
+      }
+
       const rows = await paymentDb(`/rest/v1/products?${params}`);
+
+      if (!Array.isArray(rows)) {
+        throw new Error("Invalid product list response");
+      }
 
       return res.json({
         data: rows.slice(0, input.limit).map(mapProduct),
@@ -370,7 +458,7 @@ export function createAdminProductRouter({
   });
 
   // ==========================================================
-  // GET /admin/products/:id
+  // 8. GET /admin/products/:id
   // ==========================================================
 
   router.get("/admin/products/:id", async (req, res) => {
@@ -388,12 +476,16 @@ export function createAdminProductRouter({
   });
 
   // ==========================================================
-  // POST /admin/products
+  // 9. POST /admin/products
   // ==========================================================
 
   router.post("/admin/products", async (req, res) => {
     try {
       const input = parseInput(createProductSchema, req.body);
+
+      const settings = await commerce.getSettings();
+
+      const currency = input.currency ?? settings.currency;
 
       const category = await getCategory(input.categoryId);
 
@@ -412,6 +504,8 @@ export function createAdminProductRouter({
           description: input.description,
 
           price: input.price,
+
+          currency,
 
           stock: input.stock,
 
@@ -444,6 +538,7 @@ export function createAdminProductRouter({
 
         searchSync: {
           status: "not_required",
+
           warning: null,
         },
       });
@@ -453,7 +548,7 @@ export function createAdminProductRouter({
   });
 
   // ==========================================================
-  // PATCH /admin/products/:id
+  // 10. PATCH /admin/products/:id
   // ==========================================================
 
   router.patch("/admin/products/:id", async (req, res) => {
@@ -478,6 +573,10 @@ export function createAdminProductRouter({
         payload.price = input.price;
       }
 
+      if (input.currency !== undefined) {
+        payload.currency = input.currency;
+      }
+
       if (input.stock !== undefined) {
         payload.stock = input.stock;
       }
@@ -495,13 +594,32 @@ export function createAdminProductRouter({
       if (input.categoryId !== undefined) {
         const category = await getCategory(input.categoryId);
 
-        if (currentProduct.publication_status === "active") {
-          ensurePublishable(category);
-        }
-
         payload.category_id = input.categoryId;
 
         payload.category = category?.name ?? "";
+      }
+
+      // Validate the final state of active products.
+
+      if (currentProduct.publication_status === "active") {
+        const effectiveCategoryId =
+          input.categoryId !== undefined
+            ? input.categoryId
+            : currentProduct.category_id;
+
+        const effectiveCurrency = input.currency ?? currentProduct.currency;
+
+        const effectivePrice = input.price ?? currentProduct.price;
+
+        const category = await getCategory(effectiveCategoryId);
+
+        await ensurePublishable({
+          category,
+
+          currency: effectiveCurrency,
+
+          price: effectivePrice,
+        });
       }
 
       const product = await updateProduct(productId, payload);
@@ -521,7 +639,7 @@ export function createAdminProductRouter({
   });
 
   // ==========================================================
-  // PATCH /admin/products/:id/publication
+  // 11. PATCH /admin/products/:id/publication
   // ==========================================================
 
   router.patch("/admin/products/:id/publication", async (req, res) => {
@@ -535,7 +653,13 @@ export function createAdminProductRouter({
       if (input.publicationStatus === "active") {
         const category = await getCategory(currentProduct.category_id);
 
-        ensurePublishable(category);
+        await ensurePublishable({
+          category,
+
+          currency: currentProduct.currency,
+
+          price: currentProduct.price,
+        });
       }
 
       const publishedAt =
@@ -572,7 +696,7 @@ export function createAdminProductRouter({
   });
 
   // ==========================================================
-  // PUT /admin/products/:id/collections
+  // 12. PUT /admin/products/:id/collections
   // ==========================================================
 
   router.put("/admin/products/:id/collections", async (req, res) => {
@@ -592,7 +716,10 @@ export function createAdminProductRouter({
 
         const collections = await paymentDb(`/rest/v1/collections?${params}`);
 
-        if (collections.length !== input.collectionIds.length) {
+        if (
+          !Array.isArray(collections) ||
+          collections.length !== input.collectionIds.length
+        ) {
           throw new ApiError(
             400,
             "COLLECTION_NOT_FOUND",

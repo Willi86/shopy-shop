@@ -3,7 +3,16 @@ import { z } from "zod";
 
 import { verifyCheckoutToken } from "./checkoutToken.js";
 
-const CURRENCY = "sek";
+import {
+  toStripeCurrency,
+  toMinorUnits,
+  fromMinorUnits,
+} from "../commerce/commerceService.js";
+
+// ============================================================
+// 1. CONFIGURATION AND VALIDATION
+// ============================================================
+
 const STRIPE_REQUEST_TIMEOUT_MS = 15_000;
 
 const checkoutStatusSchema = z
@@ -21,11 +30,12 @@ const checkoutStatusSchema = z
   .strict();
 
 // ============================================================
-// 1. SECURITY HELPERS
+// 2. SECURITY HELPERS
 // ============================================================
 
 function preventCaching(_req, res, next) {
-  res.setHeader("Cache-Control", "no-store");
+  res.setHeader("Cache-Control", "no-store, private, max-age=0");
+
   next();
 }
 
@@ -43,7 +53,9 @@ function isAuthorizedOrder(order, checkoutToken, customerId) {
   if (
     !verifyCheckoutToken({
       token: checkoutToken,
+
       tokenHash: order.checkout_token_hash,
+
       expiresAt: order.checkout_token_expires_at,
     })
   ) {
@@ -58,7 +70,7 @@ function isAuthorizedOrder(order, checkoutToken, customerId) {
 }
 
 // ============================================================
-// 2. DATABASE OPERATIONS
+// 3. DATABASE OPERATIONS
 // ============================================================
 
 async function findOrder(paymentDb, orderId) {
@@ -69,6 +81,7 @@ async function findOrder(paymentDb, orderId) {
       "id",
       "customer_id",
       "total_price",
+      "currency",
       "payment_status",
       "order_status",
       "paid_at",
@@ -110,7 +123,26 @@ async function findStoredSession(paymentDb, orderId) {
 }
 
 // ============================================================
-// 3. STRIPE SESSION VERIFICATION
+// 4. AUTHORITATIVE ORDER PAYMENT DETAILS
+// ============================================================
+
+function getOrderPaymentDetails(order) {
+  const currency = toStripeCurrency(order.currency);
+
+  const amount = toMinorUnits(order.total_price);
+
+  if (amount <= 0) {
+    throw new Error("Invalid stored payment amount");
+  }
+
+  return {
+    currency,
+    amount,
+  };
+}
+
+// ============================================================
+// 5. STRIPE SESSION VERIFICATION
 // ============================================================
 
 function isMatchingStripeSession({
@@ -118,6 +150,7 @@ function isMatchingStripeSession({
   sessionId,
   orderId,
   expectedAmount,
+  expectedCurrency,
 }) {
   return (
     session.id === sessionId &&
@@ -125,17 +158,18 @@ function isMatchingStripeSession({
     session.livemode === false &&
     session.client_reference_id === orderId &&
     session.metadata?.orderId === orderId &&
-    session.currency === CURRENCY &&
+    session.currency === expectedCurrency &&
     session.amount_total === expectedAmount
   );
 }
 
 // ============================================================
-// 4. RESOLVE PAYMENT STATUS
+// 6. RESOLVE PAYMENT STATUS
 // ============================================================
 
 function resolvePaymentStatus(order, storedSession, stripeSession) {
-  // Refunds take precedence over the original Stripe payment.
+  // Refunds take precedence over the original
+  // Stripe payment.
 
   if (order.payment_status === "refunded") {
     return "refunded";
@@ -145,8 +179,9 @@ function resolvePaymentStatus(order, storedSession, stripeSession) {
     return "partially_refunded";
   }
 
-  // Never report a successful payment until both systems agree
-  // and the backend has completed stock processing.
+  // Never report a successful payment until
+  // both systems agree and stock processing
+  // has completed.
 
   if (
     stripeSession.status === "complete" &&
@@ -159,8 +194,8 @@ function resolvePaymentStatus(order, storedSession, stripeSession) {
     return "paid";
   }
 
-  // Stripe received the payment, but our backend has not
-  // finished processing it yet.
+  // Stripe received the payment, but our
+  // backend has not finished processing it.
 
   if (
     stripeSession.payment_status === "paid" ||
@@ -188,7 +223,7 @@ function resolvePaymentStatus(order, storedSession, stripeSession) {
 }
 
 // ============================================================
-// 5. SECURE PAYMENT STATUS ROUTER
+// 7. SECURE PAYMENT STATUS ROUTER
 // ============================================================
 
 export function createStripeCheckoutStatusRouter({
@@ -200,8 +235,11 @@ export function createStripeCheckoutStatusRouter({
 
   router.post(
     "/stripe/checkout/status",
+
     preventCaching,
+
     optionalCustomer,
+
     async (req, res) => {
       // ------------------------------------------------------
       // A. Validate request
@@ -243,14 +281,18 @@ export function createStripeCheckoutStatusRouter({
         }
 
         // ----------------------------------------------------
-        // D. Validate expected payment amount
+        // D. Validate authoritative amount and currency
         // ----------------------------------------------------
 
-        const expectedAmount = Math.round(Number(order.total_price) * 100);
+        let expectedPayment;
 
-        if (!Number.isSafeInteger(expectedAmount) || expectedAmount < 100) {
+        try {
+          expectedPayment = getOrderPaymentDetails(order);
+        } catch {
           return res.status(409).json({
-            error: "Invalid stored payment amount",
+            code: "INVALID_STORED_PAYMENT",
+
+            error: "Invalid stored payment amount or currency",
           });
         }
 
@@ -263,6 +305,7 @@ export function createStripeCheckoutStatusRouter({
           {},
           {
             timeout: STRIPE_REQUEST_TIMEOUT_MS,
+
             maxNetworkRetries: 0,
           },
         );
@@ -274,9 +317,14 @@ export function createStripeCheckoutStatusRouter({
         if (
           !isMatchingStripeSession({
             session: stripeSession,
+
             sessionId,
+
             orderId,
-            expectedAmount,
+
+            expectedAmount: expectedPayment.amount,
+
+            expectedCurrency: expectedPayment.currency,
           })
         ) {
           console.error("Stripe payment status verification failed", {
@@ -284,6 +332,8 @@ export function createStripeCheckoutStatusRouter({
           });
 
           return res.status(409).json({
+            code: "PAYMENT_VERIFICATION_FAILED",
+
             error: "Payment session verification failed",
           });
         }
@@ -292,11 +342,13 @@ export function createStripeCheckoutStatusRouter({
         // G. Refresh database state
         // ----------------------------------------------------
 
-        // The Stripe webhook may have updated the order while
-        // the external Stripe request was running.
+        // The Stripe webhook may have updated
+        // the order while the external Stripe
+        // request was running.
 
         const [currentOrder, currentStoredSession] = await Promise.all([
           findOrder(paymentDb, orderId),
+
           findStoredSession(paymentDb, orderId),
         ]);
 
@@ -314,18 +366,39 @@ export function createStripeCheckoutStatusRouter({
           return denyAuthorization(res);
         }
 
-        const currentAmount = Math.round(
-          Number(currentOrder.total_price) * 100,
-        );
+        // ----------------------------------------------------
+        // H. Revalidate stored payment details
+        // ----------------------------------------------------
 
-        if (currentAmount !== expectedAmount) {
+        let currentPayment;
+
+        try {
+          currentPayment = getOrderPaymentDetails(currentOrder);
+        } catch {
           return res.status(409).json({
-            error: "Stored payment amount changed",
+            code: "INVALID_STORED_PAYMENT",
+
+            error: "Invalid stored payment amount or currency",
+          });
+        }
+
+        if (
+          currentPayment.amount !== expectedPayment.amount ||
+          currentPayment.currency !== expectedPayment.currency
+        ) {
+          console.error("Stored payment details changed", {
+            orderId,
+          });
+
+          return res.status(409).json({
+            code: "PAYMENT_DETAILS_CHANGED",
+
+            error: "Stored payment amount or currency changed",
           });
         }
 
         // ----------------------------------------------------
-        // H. Resolve verified payment status
+        // I. Resolve verified payment status
         // ----------------------------------------------------
 
         const status = resolvePaymentStatus(
@@ -335,26 +408,29 @@ export function createStripeCheckoutStatusRouter({
         );
 
         // ----------------------------------------------------
-        // I. Return minimal authorized payment information
+        // J. Return minimal authorized payment information
         // ----------------------------------------------------
 
         return res.status(200).json({
           orderId: currentOrder.id,
 
-          amount: Number(currentOrder.total_price),
+          amount: fromMinorUnits(currentPayment.amount),
 
-          currency: CURRENCY,
+          currency: currentPayment.currency,
 
           status,
 
           paidAt: currentOrder.paid_at ?? null,
         });
       } catch (error) {
-        // Never log checkout tokens or complete Stripe objects.
+        // Never log checkout tokens or complete
+        // Stripe objects.
 
         console.error("Secure payment status verification failed", {
           orderId,
+
           type: error?.type ?? error?.name ?? "UnknownError",
+
           code: error?.code ?? null,
         });
 

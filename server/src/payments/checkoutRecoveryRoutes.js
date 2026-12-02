@@ -10,6 +10,12 @@ import {
   ExpiredCheckoutRecoveryError,
 } from "./expiredCheckoutRecovery.js";
 
+import {
+  currencySchema,
+  moneySchema,
+  toMinorUnits,
+} from "../commerce/commerceService.js";
+
 // ============================================================
 // 1. CONFIGURATION
 // ============================================================
@@ -20,25 +26,44 @@ const recoverySchema = z.strictObject({
 
 const attemptSchema = z.object({
   cart_id: z.uuid(),
+
   order_id: z.uuid(),
+
   request_hash: z.string().regex(/^[a-f0-9]{64}$/),
 });
 
 const orderSchema = z.object({
   id: z.uuid(),
-  total_price: z.union([z.number(), z.string()]),
+
+  total_price: moneySchema.refine((value) => value > 0),
+
+  currency: currencySchema,
+
   customer_id: z.uuid().nullable(),
+
   checkout_token_hash: z.string().regex(/^[a-f0-9]{64}$/),
-  payment_status: z.string(),
-  order_status: z.string(),
+
+  payment_status: z.enum([
+    "pending",
+    "paid",
+    "failed",
+    "partially_refunded",
+    "refunded",
+  ]),
+
+  order_status: z.enum(["active", "completed", "cancelled"]),
+
   stock_deducted: z.boolean(),
+
   paid_at: z.string().nullable(),
 });
 
 const sessionSchema = z.object({
   session_id: z.string().regex(/^cs_test_[a-zA-Z0-9]+$/),
+
   order_id: z.uuid(),
-  status: z.string(),
+
+  status: z.enum(["open", "complete", "expired", "failed"]),
 });
 
 // ============================================================
@@ -64,21 +89,17 @@ async function findDatabaseRecord({
 }) {
   const params = new URLSearchParams({
     ...filters,
+
     select: fields.join(","),
+
     limit: "1",
   });
 
-  const records = await paymentDb(`/rest/v1/${table}?${params}`);
+  const response = await paymentDb(`/rest/v1/${table}?${params}`);
 
-  if (!Array.isArray(records)) {
-    throw new Error("Invalid database response");
-  }
+  const records = z.array(schema).max(1).parse(response);
 
-  if (records.length === 0) {
-    return null;
-  }
-
-  return schema.parse(records[0]);
+  return records[0] ?? null;
 }
 
 // ============================================================
@@ -93,6 +114,7 @@ async function findCheckoutAttempt({ paymentDb, attemptId, cartUserId }) {
 
     filters: {
       attempt_id: `eq.${attemptId}`,
+
       cart_user_id: `eq.${cartUserId}`,
     },
 
@@ -107,7 +129,7 @@ async function findCheckoutAttempt({ paymentDb, attemptId, cartUserId }) {
 // ============================================================
 
 async function findOrder(paymentDb, orderId) {
-  return findDatabaseRecord({
+  const order = await findDatabaseRecord({
     paymentDb,
 
     table: "orders",
@@ -119,6 +141,7 @@ async function findOrder(paymentDb, orderId) {
     fields: [
       "id",
       "total_price",
+      "currency",
       "customer_id",
       "checkout_token_hash",
       "payment_status",
@@ -129,6 +152,12 @@ async function findOrder(paymentDb, orderId) {
 
     schema: orderSchema,
   });
+
+  if (order && order.id !== orderId) {
+    throw new Error("Order identity mismatch");
+  }
+
+  return order;
 }
 
 // ============================================================
@@ -158,6 +187,7 @@ async function findStripeSession(paymentDb, orderId) {
 function respondUnauthorized(res) {
   return res.status(403).json({
     code: "RECOVERY_UNAUTHORIZED",
+
     error: "Invalid checkout authorization",
   });
 }
@@ -165,6 +195,7 @@ function respondUnauthorized(res) {
 function respondUnavailable(res) {
   return res.status(409).json({
     code: "CHECKOUT_NOT_RECOVERABLE",
+
     error: "Checkout is not available for recovery",
   });
 }
@@ -178,6 +209,18 @@ export function createCheckoutRecoveryRouter({
   paymentDb,
   optionalCustomer,
 }) {
+  if (!stripe || typeof stripe.checkout?.sessions?.retrieve !== "function") {
+    throw new TypeError("Stripe client is required");
+  }
+
+  if (typeof paymentDb !== "function") {
+    throw new TypeError("Payment database helper is required");
+  }
+
+  if (typeof optionalCustomer !== "function") {
+    throw new TypeError("Customer authentication middleware is required");
+  }
+
   const router = Router();
 
   router.post(
@@ -199,6 +242,7 @@ export function createCheckoutRecoveryRouter({
       if (!parsed.success) {
         return res.status(400).json({
           code: "INVALID_RECOVERY_REQUEST",
+
           error: "Invalid checkout recovery request",
         });
       }
@@ -210,6 +254,7 @@ export function createCheckoutRecoveryRouter({
       if (!cartUserResult.success) {
         return res.status(401).json({
           code: "CART_AUTH_INVALID",
+
           error: "Invalid cart authorization",
         });
       }
@@ -225,7 +270,9 @@ export function createCheckoutRecoveryRouter({
 
         const attempt = await findCheckoutAttempt({
           paymentDb,
+
           attemptId,
+
           cartUserId,
         });
 
@@ -237,7 +284,11 @@ export function createCheckoutRecoveryRouter({
         // C. Retrieve original order
         // ----------------------------------------------------
 
-        const order = await findOrder(paymentDb, attempt.order_id);
+        const order = await findOrder(
+          paymentDb,
+
+          attempt.order_id,
+        );
 
         if (!order) {
           return respondUnauthorized(res);
@@ -292,7 +343,11 @@ export function createCheckoutRecoveryRouter({
         // G. Retrieve original Stripe session
         // ----------------------------------------------------
 
-        const storedSession = await findStripeSession(paymentDb, order.id);
+        const storedSession = await findStripeSession(
+          paymentDb,
+
+          order.id,
+        );
 
         if (!storedSession) {
           return respondUnavailable(res);
@@ -306,10 +361,23 @@ export function createCheckoutRecoveryRouter({
         // H. Validate original order amount
         // ----------------------------------------------------
 
-        const amount = Math.round(Number(order.total_price) * 100);
+        // All store amounts are denominated in EUR.
+        //
+        // Stripe amounts are represented in integer cents.
+        //
+        // Recovery validates an existing payment session;
+        // it does not create a new Stripe charge.
 
-        if (!Number.isSafeInteger(amount) || amount < 100) {
-          throw new Error("Invalid order amount");
+        let amount;
+
+        try {
+          amount = toMinorUnits(order.total_price);
+        } catch {
+          return respondUnavailable(res);
+        }
+
+        if (amount <= 0) {
+          return respondUnavailable(res);
         }
 
         // ----------------------------------------------------
@@ -386,6 +454,7 @@ export function createCheckoutRecoveryRouter({
         if (error instanceof ExpiredCheckoutRecoveryError) {
           console.warn("Checkout recovery rejected", {
             attemptId,
+
             code: error.code,
           });
 
@@ -396,7 +465,8 @@ export function createCheckoutRecoveryRouter({
           if (
             error.code === "CANCELLATION_REJECTED" ||
             error.code === "REPLACEMENT_REJECTED" ||
-            error.code === "SESSION_VERIFICATION_FAILED"
+            error.code === "SESSION_VERIFICATION_FAILED" ||
+            error.code === "ORDER_VERIFICATION_FAILED"
           ) {
             return respondUnavailable(res);
           }
@@ -409,7 +479,7 @@ export function createCheckoutRecoveryRouter({
         console.error("Checkout recovery failed", {
           attemptId,
 
-          type: error?.name ?? "UnknownError",
+          type: error instanceof Error ? error.name : "UnknownError",
         });
 
         return res.status(500).json({

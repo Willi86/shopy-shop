@@ -1,6 +1,8 @@
 import { Router } from "express";
 import { z } from "zod";
 
+import { currencySchema, moneySchema } from "../commerce/commerceService.js";
+
 // ============================================================
 // SURURHOME
 // Public product search
@@ -15,6 +17,7 @@ const PRODUCT_COLUMNS = [
   "name",
   "description",
   "price",
+  "currency",
   "image_url",
   "stock",
   "category",
@@ -44,6 +47,8 @@ const searchSchema = z.object({
 
   collection: optionalSlugSchema,
 
+  currency: currencySchema.default("EUR"),
+
   sort: z
     .enum(["featured", "newest", "price_asc", "price_desc", "name", "name_asc"])
     .default("newest"),
@@ -55,21 +60,59 @@ const searchSchema = z.object({
 
 const productIdSchema = z.uuid();
 
+const publicProductSchema = z.object({
+  id: z.uuid(),
+
+  name: z.string().min(1),
+
+  description: z.string().nullable(),
+
+  price: moneySchema,
+
+  currency: currencySchema,
+
+  stock: z.number().int().nonnegative(),
+
+  category_id: z.uuid(),
+
+  image_url: z.string().nullable(),
+
+  publication_status: z.literal("active"),
+
+  published_at: z
+    .string()
+    .refine((value) => Number.isFinite(Date.parse(value))),
+
+  catalog_category: z.object({
+    id: z.uuid(),
+
+    name: z.string().min(1),
+
+    slug: z.string().min(1),
+  }),
+});
+
 // ============================================================
 // 2. SORTING
 // ============================================================
 
 const DATABASE_SORTING = {
   featured: "published_at.desc,id.asc",
+
   newest: "published_at.desc,id.asc",
+
   price_asc: "price.asc,id.asc",
+
   price_desc: "price.desc,id.asc",
+
   name: "name.asc,id.asc",
+
   name_asc: "name.asc,id.asc",
 };
 
 const nameCollator = new Intl.Collator("es", {
   sensitivity: "base",
+
   numeric: true,
 });
 
@@ -78,15 +121,11 @@ function sortSearchProducts(products, sort) {
 
   switch (sort) {
     case "price_asc":
-      result.sort(
-        (a, b) => Number(a.price) - Number(b.price) || a.id.localeCompare(b.id),
-      );
+      result.sort((a, b) => a.price - b.price || a.id.localeCompare(b.id));
       break;
 
     case "price_desc":
-      result.sort(
-        (a, b) => Number(b.price) - Number(a.price) || a.id.localeCompare(b.id),
-      );
+      result.sort((a, b) => b.price - a.price || a.id.localeCompare(b.id));
       break;
 
     case "name":
@@ -121,21 +160,34 @@ function sortSearchProducts(products, sort) {
 function toPublicProduct(product) {
   return {
     id: product.id,
+
     name: product.name,
+
     description: product.description ?? "",
-    price: Number(product.price),
-    stock: Number(product.stock),
+
+    price: product.price,
+
+    currency: product.currency,
+
+    stock: product.stock,
+
     category: product.catalog_category.name,
+
     category_id: product.category_id,
+
     category_slug: product.catalog_category.slug,
+
     image_url: product.image_url ?? "",
+
     publication_status: product.publication_status,
+
     published_at: product.published_at,
   };
 }
 
 function createSearchResponse({
   products,
+  currency,
   page,
   limit,
   total,
@@ -145,14 +197,20 @@ function createSearchResponse({
   return {
     data: products.map(toPublicProduct),
 
+    currency,
+
     pagination: {
       page,
+
       limit,
+
       total,
+
       totalPages: Math.ceil(total / limit),
     },
 
     searchProvider,
+
     truncated,
   };
 }
@@ -161,14 +219,22 @@ function createSearchResponse({
 // 4. PUBLIC DATABASE QUERY
 // ============================================================
 
-function createProductFilters({ category, collection }) {
+function createProductFilters({ category, collection, currency }) {
   const select = [
     PRODUCT_COLUMNS,
+
     "catalog_category:categories!products_category_id_fkey!inner(id,name,slug)",
   ];
 
   const filters = new URLSearchParams({
     publication_status: "eq.active",
+
+    currency: `eq.${currency}`,
+
+    price: "gt.0",
+
+    published_at: `lte.${new Date().toISOString()}`,
+
     "catalog_category.is_active": "eq.true",
   });
 
@@ -237,6 +303,7 @@ export function createProductSearchRouter({
   async function fetchProducts(filters, { exactCount = false } = {}) {
     const headers = {
       apikey: supabasePublishableKey,
+
       Accept: "application/json",
     };
 
@@ -246,6 +313,7 @@ export function createProductSearchRouter({
 
     const response = await fetch(`${productsUrl}?${filters.toString()}`, {
       headers,
+
       signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
     });
 
@@ -253,14 +321,13 @@ export function createProductSearchRouter({
       throw new Error(`Supabase product request failed: ${response.status}`);
     }
 
-    const products = await response.json();
+    const payload = await response.json();
 
-    if (!Array.isArray(products)) {
-      throw new Error("Invalid Supabase product response");
-    }
+    const products = z.array(publicProductSchema).parse(payload);
 
     return {
       products,
+
       total: exactCount ? readExactCount(response) : products.length,
     };
   }
@@ -269,10 +336,20 @@ export function createProductSearchRouter({
   // 7. PRODUCT BROWSING
   // ==========================================================
 
-  async function browseProducts({ category, collection, sort, page, limit }) {
+  async function browseProducts({
+    category,
+    collection,
+    currency,
+    sort,
+    page,
+    limit,
+  }) {
     const filters = createProductFilters({
       category,
+
       collection,
+
+      currency,
     });
 
     filters.set("offset", String((page - 1) * limit));
@@ -287,9 +364,15 @@ export function createProductSearchRouter({
 
     return createSearchResponse({
       products,
+
+      currency,
+
       page,
+
       limit,
+
       total,
+
       searchProvider: "supabase",
     });
   }
@@ -339,6 +422,7 @@ export function createProductSearchRouter({
       }
 
       seenIds.add(productId);
+
       ids.push(productId);
     }
 
@@ -354,7 +438,7 @@ export function createProductSearchRouter({
   // 9. VALIDATE ALGOLIA MATCHES AGAINST SUPABASE
   // ==========================================================
 
-  async function loadMatchingProducts({ ids, category, collection }) {
+  async function loadMatchingProducts({ ids, category, collection, currency }) {
     if (ids.length === 0) {
       return [];
     }
@@ -366,7 +450,10 @@ export function createProductSearchRouter({
 
       const filters = createProductFilters({
         category,
+
         collection,
+
+        currency,
       });
 
       filters.set("id", `in.(${batch.join(",")})`);
@@ -381,6 +468,7 @@ export function createProductSearchRouter({
     }
 
     // Restore Algolia relevance order.
+
     return ids.flatMap((id) => {
       const product = productsById.get(id);
 
@@ -396,6 +484,7 @@ export function createProductSearchRouter({
     q,
     category,
     collection,
+    currency,
     sort,
     page,
     limit,
@@ -404,8 +493,12 @@ export function createProductSearchRouter({
 
     const matchingProducts = await loadMatchingProducts({
       ids,
+
       category,
+
       collection,
+
+      currency,
     });
 
     const sortedProducts = sortSearchProducts(matchingProducts, sort);
@@ -418,10 +511,17 @@ export function createProductSearchRouter({
 
     return createSearchResponse({
       products,
+
+      currency,
+
       page,
+
       limit,
+
       total,
+
       searchProvider: "algolia",
+
       truncated,
     });
   }
@@ -452,10 +552,9 @@ export function createProductSearchRouter({
 
       return res.json(result);
     } catch (error) {
-      console.error(
-        "Public product search failed:",
-        error instanceof Error ? error.message : "Unknown error",
-      );
+      console.error("Public product search failed", {
+        errorType: error instanceof Error ? error.name : "UnknownError",
+      });
 
       return res.status(502).json({
         error: "No hemos podido cargar los productos.",

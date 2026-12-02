@@ -1,6 +1,13 @@
 import { Router } from "express";
 import { z } from "zod";
 
+import {
+  currencySchema,
+  moneySchema,
+  toStripeCurrency,
+  STORE_CURRENCY,
+} from "../commerce/commerceService.js";
+
 import { verifyCheckoutToken } from "../payments/checkoutToken.js";
 
 import {
@@ -20,8 +27,11 @@ import {
 
 const tokenSchema = z.string().regex(/^[a-f0-9]{64}$/);
 
+const confirmationCurrencySchema = z.literal(toStripeCurrency(STORE_CURRENCY));
+
 const orderAccessSchema = z.strictObject({
   orderId: z.uuid(),
+
   checkoutToken: tokenSchema,
 });
 
@@ -31,15 +41,20 @@ const orderConfirmationSchema = z.strictObject({
 
 const registrationResultSchema = z.object({
   status: z.literal("registered"),
+
   orderId: z.uuid(),
+
   tokenId: z.uuid(),
 });
 
 const confirmationResultSchema = z.object({
   status: z.literal("authorized"),
+
   orderId: z.uuid(),
-  amount: z.coerce.number().finite().nonnegative(),
-  currency: z.literal("sek"),
+
+  amount: moneySchema,
+
+  currency: confirmationCurrencySchema,
 
   paymentStatus: z.enum(["paid", "partially_refunded", "refunded"]),
 
@@ -57,6 +72,30 @@ const confirmationResultSchema = z.object({
   paidAt: z.string().refine((value) => Number.isFinite(Date.parse(value))),
 });
 
+const orderAuthorizationSchema = z.object({
+  id: z.uuid(),
+
+  currency: currencySchema,
+
+  customer_id: z.uuid().nullable(),
+
+  payment_status: z.enum([
+    "pending",
+    "paid",
+    "failed",
+    "partially_refunded",
+    "refunded",
+  ]),
+
+  stock_deducted: z.boolean(),
+
+  paid_at: z.string().nullable(),
+
+  checkout_token_hash: z.string().nullable(),
+
+  checkout_token_expires_at: z.string().nullable(),
+});
+
 // ============================================================
 // 2. DATABASE HELPERS
 // ============================================================
@@ -64,6 +103,7 @@ const confirmationResultSchema = z.object({
 async function callRpc(paymentDb, functionName, parameters) {
   return paymentDb(`/rest/v1/rpc/${functionName}`, {
     method: "POST",
+
     body: JSON.stringify(parameters),
   });
 }
@@ -74,6 +114,7 @@ async function findOrder(paymentDb, orderId) {
 
     select: [
       "id",
+      "currency",
       "customer_id",
       "payment_status",
       "stock_deducted",
@@ -85,22 +126,33 @@ async function findOrder(paymentDb, orderId) {
     limit: "1",
   });
 
-  const orders = await paymentDb(`/rest/v1/orders?${parameters.toString()}`, {
+  const response = await paymentDb(`/rest/v1/orders?${parameters.toString()}`, {
     method: "GET",
   });
 
-  if (!Array.isArray(orders)) {
-    throw new Error("Invalid order database response");
+  const orders = z.array(orderAuthorizationSchema).max(1).parse(response);
+
+  const order = orders[0] ?? null;
+
+  if (order && order.id !== orderId) {
+    throw new Error("Order authorization identity mismatch");
   }
 
-  return orders[0] ?? null;
+  return order;
 }
 
 async function retrieveConfirmation(paymentDb, orderId, accessToken) {
-  return callRpc(paymentDb, "get_order_confirmation", {
-    p_order_id: orderId,
-    p_token_hash: hashOrderAccessToken(accessToken),
-  });
+  return callRpc(
+    paymentDb,
+
+    "get_order_confirmation",
+
+    {
+      p_order_id: orderId,
+
+      p_token_hash: hashOrderAccessToken(accessToken),
+    },
+  );
 }
 
 // ============================================================
@@ -111,6 +163,7 @@ function preventCaching(res) {
   res.setHeader("Cache-Control", "no-store, private, max-age=0");
 
   res.setHeader("Pragma", "no-cache");
+
   res.setHeader("Referrer-Policy", "no-referrer");
 }
 
@@ -141,11 +194,18 @@ function hasCustomerOwnership(order, customerId) {
   );
 }
 
-function validateConfirmation(confirmation, orderId) {
+function validateConfirmation(confirmation, order) {
+  // The authoritative database response must
+  // match both the order identity and currency.
+
   const result = confirmationResultSchema.parse(confirmation);
 
-  if (result.orderId !== orderId) {
+  if (result.orderId !== order.id) {
     throw new Error("Order confirmation mismatch");
+  }
+
+  if (result.currency !== toStripeCurrency(order.currency)) {
+    throw new Error("Order confirmation currency mismatch");
   }
 
   return result;
@@ -195,8 +255,11 @@ export function createOrderConfirmationRouter({ paymentDb, optionalCustomer }) {
 
   router.post(
     "/orders/access",
+
     preventCrossSiteRequests,
+
     optionalCustomer,
+
     async (req, res) => {
       preventCaching(res);
 
@@ -225,15 +288,18 @@ export function createOrderConfirmationRouter({ paymentDb, optionalCustomer }) {
         if (existingToken) {
           const confirmation = await retrieveConfirmation(
             paymentDb,
+
             orderId,
+
             existingToken,
           );
 
           if (confirmation?.status === "authorized") {
-            validateConfirmation(confirmation, orderId);
+            validateConfirmation(confirmation, order);
 
             return res.status(200).json({
               orderId,
+
               accessGranted: true,
             });
           }
@@ -249,11 +315,14 @@ export function createOrderConfirmationRouter({ paymentDb, optionalCustomer }) {
           }
         }
 
-        // New credentials require valid checkout authorization.
+        // New credentials require valid
+        // checkout authorization.
 
         const authorized = verifyCheckoutToken({
           token: checkoutToken,
+
           tokenHash: order.checkout_token_hash,
+
           expiresAt: order.checkout_token_expires_at,
         });
 
@@ -271,9 +340,12 @@ export function createOrderConfirmationRouter({ paymentDb, optionalCustomer }) {
 
         const registration = await callRpc(
           paymentDb,
+
           "register_order_access_token",
+
           {
             p_order_id: orderId,
+
             p_token_hash: tokenHash,
           },
         );
@@ -281,6 +353,7 @@ export function createOrderConfirmationRouter({ paymentDb, optionalCustomer }) {
         if (registration?.status === "token_limit_reached") {
           return res.status(409).json({
             code: "ORDER_ACCESS_LIMIT_REACHED",
+
             error: "Order access limit reached",
           });
         }
@@ -301,20 +374,32 @@ export function createOrderConfirmationRouter({ paymentDb, optionalCustomer }) {
           throw new Error("Order access registration mismatch");
         }
 
-        // The persistent credential is delivered only
-        // through an HttpOnly cookie.
+        // The persistent credential is delivered
+        // only through an HttpOnly cookie.
 
-        setOrderAccessCookie(res, result.orderId, token);
+        setOrderAccessCookie(
+          res,
+
+          result.orderId,
+
+          token,
+        );
 
         return res.status(201).json({
           orderId: result.orderId,
+
           accessGranted: true,
         });
       } catch (error) {
-        console.error("Order access registration failed", {
-          orderId,
-          errorName: error instanceof Error ? error.name : "UnknownError",
-        });
+        console.error(
+          "Order access registration failed",
+
+          {
+            orderId,
+
+            errorName: error instanceof Error ? error.name : "UnknownError",
+          },
+        );
 
         return res.status(500).json({
           error: "Could not create order access",
@@ -330,8 +415,11 @@ export function createOrderConfirmationRouter({ paymentDb, optionalCustomer }) {
 
   router.post(
     "/orders/confirmation",
+
     preventCrossSiteRequests,
+
     optionalCustomer,
+
     async (req, res) => {
       preventCaching(res);
 
@@ -346,8 +434,8 @@ export function createOrderConfirmationRouter({ paymentDb, optionalCustomer }) {
       const { orderId } = parsed.data;
 
       try {
-        // Read authorization from the HttpOnly cookie,
-        // never from the JSON request body.
+        // Read authorization from the HttpOnly
+        // cookie, never from the JSON body.
 
         const accessToken = readOrderAccessCookie(req, orderId);
 
@@ -363,7 +451,9 @@ export function createOrderConfirmationRouter({ paymentDb, optionalCustomer }) {
 
         const confirmation = await retrieveConfirmation(
           paymentDb,
+
           orderId,
+
           accessToken,
         );
 
@@ -379,22 +469,33 @@ export function createOrderConfirmationRouter({ paymentDb, optionalCustomer }) {
           });
         }
 
-        const result = validateConfirmation(confirmation, orderId);
+        const result = validateConfirmation(confirmation, order);
 
         return res.status(200).json({
           orderId: result.orderId,
+
           amount: result.amount,
+
           currency: result.currency,
+
           paymentStatus: result.paymentStatus,
+
           orderStatus: result.orderStatus,
+
           fulfillmentStatus: result.fulfillmentStatus,
+
           paidAt: result.paidAt,
         });
       } catch (error) {
-        console.error("Order confirmation request failed", {
-          orderId,
-          errorName: error instanceof Error ? error.name : "UnknownError",
-        });
+        console.error(
+          "Order confirmation request failed",
+
+          {
+            orderId,
+
+            errorName: error instanceof Error ? error.name : "UnknownError",
+          },
+        );
 
         return res.status(500).json({
           error: "Could not retrieve order confirmation",

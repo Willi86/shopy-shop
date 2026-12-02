@@ -15,69 +15,88 @@ import {
 } from "./stripeCheckoutReservation.js";
 
 import {
-  normalizePostalCode,
-  validateServicePoint,
-} from "../shipping/shippingService.js";
+  CommerceConfigurationError,
+  currencySchema,
+  moneySchema,
+  STORE_COUNTRY,
+  normalizeMarketPostalCode,
+  toStripeCurrency,
+  toMinorUnits,
+} from "../commerce/commerceService.js";
+
+import { createShippingService } from "../shipping/shippingService.js";
 
 // ============================================================
 // 1. CONFIGURATION AND VALIDATION
 // ============================================================
 
-const CURRENCY = "sek";
-
 const STRIPE_REQUEST_TIMEOUT_MS = 15_000;
+
 const MINIMUM_RETRY_TIME_MS = 30_000;
 
 const uuidSchema = z.uuid();
 
-const checkoutSchema = z.object({
-  attemptId: uuidSchema,
+const checkoutSchema = z
+  .object({
+    attemptId: uuidSchema,
 
-  cartId: uuidSchema,
+    cartId: uuidSchema,
 
-  customerName: z.string().trim().min(1).max(200),
+    customerName: z.string().trim().min(1).max(200),
 
-  customerEmail: z.email(),
+    customerEmail: z.email(),
 
-  customerAddress: z.string().trim().min(1).max(500),
+    customerAddress: z.string().trim().min(1).max(500),
 
-  postalCode: z.string().trim().min(1).max(30),
+    postalCode: z.string().trim().min(1).max(30),
 
-  city: z.string().trim().min(1).max(150),
+    city: z.string().trim().min(1).max(150),
 
-  shippingMethod: z.enum(["pickup", "home"]),
+    shippingMethod: z.enum(["pickup", "home"]),
 
-  pickupPointId: z.string().trim().min(1).max(100).optional(),
+    pickupPointId: z.string().trim().min(1).max(100).optional(),
 
-  items: z
-    .array(
-      z.object({
-        productId: uuidSchema,
-        quantity: z.number().int().min(1).max(100),
-      }),
-    )
-    .min(1)
-    .max(100),
-});
+    items: z
+      .array(
+        z
+          .object({
+            productId: uuidSchema,
 
-const stripeCheckoutSchema = z.object({
-  orderId: uuidSchema,
+            quantity: z.number().int().min(1).max(100),
+          })
+          .strict(),
+      )
+      .min(1)
+      .max(100),
+  })
+  .strict();
 
-  checkoutToken: z.string().regex(/^[a-f0-9]{64}$/),
-});
+const stripeCheckoutSchema = z
+  .object({
+    orderId: uuidSchema,
+
+    checkoutToken: z.string().regex(/^[a-f0-9]{64}$/),
+  })
+  .strict();
 
 const checkoutResultSchema = z.discriminatedUnion("status", [
   z.object({
     status: z.literal("created"),
+
     orderId: uuidSchema,
+
     paymentStatus: z.string(),
+
     orderStatus: z.string(),
   }),
 
   z.object({
     status: z.literal("recovered"),
+
     orderId: uuidSchema,
+
     paymentStatus: z.string(),
+
     orderStatus: z.string(),
   }),
 
@@ -94,6 +113,36 @@ const checkoutResultSchema = z.discriminatedUnion("status", [
   }),
 ]);
 
+const checkoutAttemptSchema = z.object({
+  cart_id: uuidSchema,
+
+  request_hash: z.string().regex(/^[a-f0-9]{64}$/),
+
+  order_id: uuidSchema,
+});
+
+const orderCurrencySchema = z.object({
+  currency: currencySchema,
+});
+
+const paymentOrderSchema = z.object({
+  id: uuidSchema,
+
+  total_price: moneySchema.refine((value) => value > 0),
+
+  currency: currencySchema,
+
+  payment_status: z.string(),
+
+  order_status: z.string(),
+
+  customer_id: uuidSchema.nullable(),
+
+  checkout_token_hash: z.string().nullable(),
+
+  checkout_token_expires_at: z.string().nullable(),
+});
+
 // ============================================================
 // 2. SHARED PAYMENT HELPERS
 // ============================================================
@@ -107,6 +156,7 @@ function preventCaching(_req, res, next) {
 function normalizeCheckoutItems(items) {
   const normalizedItems = items.map((item) => ({
     productId: item.productId.toLowerCase(),
+
     quantity: item.quantity,
   }));
 
@@ -128,6 +178,9 @@ function normalizeCheckoutItems(items) {
 // ============================================================
 // 3. CHECKOUT REQUEST FINGERPRINT
 // ============================================================
+
+// Preserve version 1 for compatibility with existing
+// checkout attempts and recoverable authorization tokens.
 
 function createCheckoutRequestHash({
   data,
@@ -182,28 +235,42 @@ async function findCheckoutAttempt({ paymentDb, cartUserId, attemptId }) {
     limit: "1",
   });
 
-  const attempts = await paymentDb(
+  const response = await paymentDb(
     `/rest/v1/checkout_order_attempts?${params}`,
   );
 
-  if (!Array.isArray(attempts)) {
-    throw new Error("Invalid checkout attempt database response");
-  }
+  const attempts = z.array(checkoutAttemptSchema).max(1).parse(response);
 
   return attempts[0] ?? null;
+}
+
+async function getOrderCurrency(paymentDb, orderId) {
+  const params = new URLSearchParams({
+    id: `eq.${orderId}`,
+
+    select: "currency",
+
+    limit: "1",
+  });
+
+  const response = await paymentDb(`/rest/v1/orders?${params}`);
+
+  const orders = z.array(orderCurrencySchema).length(1).parse(response);
+
+  return orders[0].currency;
 }
 
 // ============================================================
 // 5. STRIPE SESSION HELPERS
 // ============================================================
 
-function isMatchingStripeSession(session, orderId, amount) {
+function isMatchingStripeSession(session, orderId, amount, currency) {
   return (
     session.mode === "payment" &&
     session.livemode === false &&
     session.client_reference_id === orderId &&
     session.metadata?.orderId === orderId &&
-    session.currency === CURRENCY &&
+    session.currency === currency &&
     session.amount_total === amount
   );
 }
@@ -218,7 +285,12 @@ function isPayableStripeSession(session) {
   );
 }
 
-function buildStripeRequestParameters({ orderId, amount, frontendOrigin }) {
+function buildStripeRequestParameters({
+  orderId,
+  amount,
+  currency,
+  frontendOrigin,
+}) {
   return {
     mode: "payment",
 
@@ -235,7 +307,7 @@ function buildStripeRequestParameters({ orderId, amount, frontendOrigin }) {
     line_items: [
       {
         price_data: {
-          currency: CURRENCY,
+          currency,
 
           product_data: {
             name: `SururHome order ${orderId.slice(0, 8)}`,
@@ -325,14 +397,17 @@ async function respondWithExistingSession({
   storedSession,
   orderId,
   amount,
+  currency,
   res,
 }) {
   const existingSession = await stripe.checkout.sessions.retrieve(
     storedSession.session_id,
   );
 
-  if (!isMatchingStripeSession(existingSession, orderId, amount)) {
-    console.error("Existing Stripe session verification failed", { orderId });
+  if (!isMatchingStripeSession(existingSession, orderId, amount, currency)) {
+    console.error("Existing Stripe session verification failed", {
+      orderId,
+    });
 
     return res.status(409).json({
       error: "Payment session verification failed",
@@ -362,11 +437,13 @@ async function respondWithExistingSession({
 function respondWithReservationError(error, orderId, res) {
   console.error("Stripe payment reservation rejected", {
     orderId,
+
     code: error.code,
   });
 
   switch (error.code) {
     case "RESERVATION_EXPIRED":
+
     case "RESERVATION_PARAMETERS_CHANGED":
       return res.status(409).json({
         error: "Payment requires reconciliation",
@@ -392,6 +469,10 @@ export function createStripeCheckoutRouter({
   frontendOrigin,
 }) {
   const router = Router();
+
+  const shippingService = createShippingService({
+    paymentDb,
+  });
 
   // ==========================================================
   // 9.1 IDEMPOTENT ORDER CREATION
@@ -436,20 +517,8 @@ export function createStripeCheckoutRouter({
       }
 
       // ------------------------------------------------------
-      // A. Normalize and validate checkout information
+      // A. Validate checkout items
       // ------------------------------------------------------
-
-      let postalCode;
-
-      try {
-        postalCode = normalizePostalCode(data.postalCode);
-      } catch {
-        return res.status(400).json({
-          code: "INVALID_POSTAL_CODE",
-
-          error: "Invalid Swedish postal code",
-        });
-      }
 
       const items = normalizeCheckoutItems(data.items);
 
@@ -479,43 +548,18 @@ export function createStripeCheckoutRouter({
 
       try {
         // ----------------------------------------------------
-        // B. Create a stable request fingerprint
-        // ----------------------------------------------------
-
-        const requestHash = createCheckoutRequestHash({
-          data,
-          postalCode,
-          items,
-          customerId,
-          cartUserId,
-        });
-
-        // ----------------------------------------------------
-        // C. Reproduce the original authorization token
-        // ----------------------------------------------------
-
-        const { token, tokenHash, expiresAt } = createRecoverableCheckoutToken({
-          attemptId,
-          cartId,
-          cartUserId,
-          requestHash,
-        });
-
-        // ----------------------------------------------------
-        // D. Check for an existing checkout attempt
+        // B. Find existing checkout attempt
         // ----------------------------------------------------
 
         const existingAttempt = await findCheckoutAttempt({
           paymentDb,
+
           cartUserId,
+
           attemptId,
         });
 
-        if (
-          existingAttempt &&
-          (existingAttempt.cart_id !== cartId ||
-            existingAttempt.request_hash !== requestHash)
-        ) {
+        if (existingAttempt && existingAttempt.cart_id !== cartId) {
           return res.status(409).json({
             code: "CHECKOUT_ATTEMPT_CONFLICT",
 
@@ -524,38 +568,134 @@ export function createStripeCheckoutRouter({
         }
 
         // ----------------------------------------------------
-        // E. Validate shipping for new attempts only
+        // C. Normalize postal code
+        // ----------------------------------------------------
+
+        let postalCode;
+
+        let shippingOptions = null;
+
+        if (existingAttempt) {
+          // Verify that the existing order belongs
+          // to the supported store currency.
+
+          await getOrderCurrency(paymentDb, existingAttempt.order_id);
+        }
+
+        try {
+          if (existingAttempt) {
+            // Recover an existing checkout without
+            // recalculating its shipping configuration.
+            //
+            // The store currently serves Spain.
+            // Currency does not determine destination country.
+
+            postalCode = normalizeMarketPostalCode(
+              data.postalCode,
+              STORE_COUNTRY,
+            );
+          } else {
+            // Load current shipping configuration
+            // only for a new checkout attempt.
+
+            shippingOptions = await shippingService.getShippingOptions(
+              data.postalCode,
+            );
+
+            postalCode = shippingOptions.postalCode;
+          }
+        } catch (error) {
+          if (error instanceof CommerceConfigurationError) {
+            throw error;
+          }
+
+          if (error instanceof z.ZodError) {
+            return res.status(400).json({
+              code: "INVALID_POSTAL_CODE",
+
+              error: "Invalid postal code",
+            });
+          }
+
+          throw error;
+        }
+
+        // ----------------------------------------------------
+        // D. Create stable request fingerprint
+        // ----------------------------------------------------
+
+        const requestHash = createCheckoutRequestHash({
+          data,
+
+          postalCode,
+
+          items,
+
+          customerId,
+
+          cartUserId,
+        });
+
+        if (existingAttempt && existingAttempt.request_hash !== requestHash) {
+          return res.status(409).json({
+            code: "CHECKOUT_ATTEMPT_CONFLICT",
+
+            error: "Checkout attempt information has changed",
+          });
+        }
+
+        // ----------------------------------------------------
+        // E. Reproduce authorization token
+        // ----------------------------------------------------
+
+        const { token, tokenHash, expiresAt } = createRecoverableCheckoutToken({
+          attemptId,
+
+          cartId,
+
+          cartUserId,
+
+          requestHash,
+        });
+
+        // ----------------------------------------------------
+        // F. Validate shipping for new orders
         // ----------------------------------------------------
 
         let pickupPoint = null;
 
-        if (!existingAttempt && data.shippingMethod === "pickup") {
-          try {
-            pickupPoint = await validateServicePoint(
-              postalCode,
-              data.pickupPointId,
-            );
-          } catch {
-            console.error("Pickup point validation failed");
+        if (!existingAttempt) {
+          const selectedMethod = shippingOptions?.methods.find(
+            (method) => method.id === data.shippingMethod,
+          );
 
-            return res.status(502).json({
+          if (!selectedMethod) {
+            return res.status(400).json({
               code: "SHIPPING_UNAVAILABLE",
 
-              error: "Could not validate pickup point",
+              error:
+                "Selected shipping method is unavailable for this postal code",
             });
           }
 
-          if (!pickupPoint) {
-            return res.status(400).json({
-              code: "INVALID_PICKUP_POINT",
+          if (data.shippingMethod === "pickup") {
+            pickupPoint =
+              shippingOptions.servicePoints.find(
+                (point) => point.id === data.pickupPointId,
+              ) ?? null;
 
-              error: "Invalid pickup point for this postal code",
-            });
+            if (!pickupPoint) {
+              return res.status(400).json({
+                code: "INVALID_PICKUP_POINT",
+
+                error: "Invalid pickup point for this postal code",
+              });
+            }
           }
         }
 
         // ----------------------------------------------------
-        // F. Atomically create or recover the order
+        // G. Atomically create or recover order
         // ----------------------------------------------------
 
         const databaseResult = await paymentDb(
@@ -604,7 +744,7 @@ export function createStripeCheckoutRouter({
         );
 
         // ----------------------------------------------------
-        // G. Validate database response
+        // H. Validate database response
         // ----------------------------------------------------
 
         const result = checkoutResultSchema.safeParse(databaseResult);
@@ -616,7 +756,7 @@ export function createStripeCheckoutRouter({
         const checkout = result.data;
 
         // ----------------------------------------------------
-        // H. Handle conflicting or expired attempts
+        // I. Handle conflicts and expired attempts
         // ----------------------------------------------------
 
         switch (checkout.status) {
@@ -643,7 +783,7 @@ export function createStripeCheckoutRouter({
         }
 
         // ----------------------------------------------------
-        // I. Return original or newly created order
+        // J. Return original or newly created order
         // ----------------------------------------------------
 
         return res.status(checkout.status === "created" ? 201 : 200).json({
@@ -658,6 +798,14 @@ export function createStripeCheckoutRouter({
           recovered: checkout.status === "recovered",
         });
       } catch (error) {
+        if (error instanceof CommerceConfigurationError) {
+          return res.status(503).json({
+            code: "COMMERCE_UNAVAILABLE",
+
+            error: "Store configuration is temporarily unavailable",
+          });
+        }
+
         console.error("Idempotent checkout creation failed", {
           attemptId,
 
@@ -674,7 +822,7 @@ export function createStripeCheckoutRouter({
   );
 
   // ==========================================================
-  // 9.2 CREATE OR REUSE AUTHORIZED STRIPE CHECKOUT SESSION
+  // 9.2 CREATE OR REUSE AUTHORIZED STRIPE SESSION
   // ==========================================================
 
   router.post(
@@ -697,7 +845,7 @@ export function createStripeCheckoutRouter({
 
       try {
         // ----------------------------------------------------
-        // A. Retrieve order
+        // A. Retrieve order including original currency
         // ----------------------------------------------------
 
         const params = new URLSearchParams({
@@ -706,6 +854,7 @@ export function createStripeCheckoutRouter({
           select: [
             "id",
             "total_price",
+            "currency",
             "payment_status",
             "order_status",
             "customer_id",
@@ -716,9 +865,11 @@ export function createStripeCheckoutRouter({
           limit: "1",
         });
 
-        const orders = await paymentDb(`/rest/v1/orders?${params}`);
+        const response = await paymentDb(`/rest/v1/orders?${params}`);
 
-        const order = Array.isArray(orders) ? orders[0] : null;
+        const orders = z.array(paymentOrderSchema).max(1).parse(response);
+
+        const order = orders[0] ?? null;
 
         // ----------------------------------------------------
         // B. Verify checkout authorization
@@ -726,6 +877,7 @@ export function createStripeCheckoutRouter({
 
         if (
           !order ||
+          order.id !== orderId.toLowerCase() ||
           !verifyCheckoutToken({
             token: checkoutToken,
 
@@ -761,16 +913,36 @@ export function createStripeCheckoutRouter({
           });
         }
 
-        const amountInOre = Math.round(Number(order.total_price) * 100);
+        // ----------------------------------------------------
+        // D. Validate authoritative amount and currency
+        // ----------------------------------------------------
 
-        if (!Number.isSafeInteger(amountInOre) || amountInOre < 100) {
+        let amountInMinorUnits;
+
+        let currency;
+
+        try {
+          currency = toStripeCurrency(order.currency);
+
+          amountInMinorUnits = toMinorUnits(order.total_price);
+        } catch {
           return res.status(400).json({
+            code: "INVALID_ORDER_AMOUNT",
+
+            error: "Invalid order amount or currency",
+          });
+        }
+
+        if (amountInMinorUnits <= 0) {
+          return res.status(400).json({
+            code: "INVALID_ORDER_AMOUNT",
+
             error: "Invalid order amount",
           });
         }
 
         // ----------------------------------------------------
-        // D. Reuse an existing payment session
+        // E. Reuse existing payment session
         // ----------------------------------------------------
 
         const storedSession = await findStoredStripeSession(paymentDb, orderId);
@@ -783,26 +955,30 @@ export function createStripeCheckoutRouter({
 
             orderId,
 
-            amount: amountInOre,
+            amount: amountInMinorUnits,
+
+            currency,
 
             res,
           });
         }
 
         // ----------------------------------------------------
-        // E. Build immutable Stripe request parameters
+        // F. Build immutable Stripe parameters
         // ----------------------------------------------------
 
         const requestParameters = buildStripeRequestParameters({
           orderId,
 
-          amount: amountInOre,
+          amount: amountInMinorUnits,
+
+          currency,
 
           frontendOrigin,
         });
 
         // ----------------------------------------------------
-        // F. Persist reservation before contacting Stripe
+        // G. Persist reservation
         // ----------------------------------------------------
 
         const reservation = await reserveStripeCheckout({
@@ -814,7 +990,7 @@ export function createStripeCheckoutRouter({
         });
 
         // ----------------------------------------------------
-        // G. Check for a concurrent saved session
+        // H. Check concurrent saved session
         // ----------------------------------------------------
 
         const concurrentSession = await findStoredStripeSession(
@@ -830,14 +1006,16 @@ export function createStripeCheckoutRouter({
 
             orderId,
 
-            amount: amountInOre,
+            amount: amountInMinorUnits,
+
+            currency,
 
             res,
           });
         }
 
         // ----------------------------------------------------
-        // H. Verify remaining reservation time
+        // I. Verify remaining reservation time
         // ----------------------------------------------------
 
         const remainingRetryTime =
@@ -869,7 +1047,7 @@ export function createStripeCheckoutRouter({
         }
 
         // ----------------------------------------------------
-        // I. Contact Stripe with persisted parameters
+        // J. Create Stripe session
         // ----------------------------------------------------
 
         const session = await stripe.checkout.sessions.create(
@@ -884,18 +1062,23 @@ export function createStripeCheckoutRouter({
         );
 
         // ----------------------------------------------------
-        // J. Verify Stripe response
+        // K. Verify Stripe response
         // ----------------------------------------------------
 
         if (
           !session.id ||
-          !isMatchingStripeSession(session, orderId, amountInOre)
+          !isMatchingStripeSession(
+            session,
+            orderId,
+            amountInMinorUnits,
+            currency,
+          )
         ) {
           throw new Error("Stripe returned an invalid checkout session");
         }
 
         // ----------------------------------------------------
-        // K. Persist and verify the Stripe session
+        // L. Persist Stripe session
         // ----------------------------------------------------
 
         const persistedSession = await storeStripeSession(
@@ -905,7 +1088,7 @@ export function createStripeCheckoutRouter({
         );
 
         // ----------------------------------------------------
-        // L. Retrieve authoritative Stripe session state
+        // M. Retrieve authoritative session state
         // ----------------------------------------------------
 
         const currentSession = await stripe.checkout.sessions.retrieve(
@@ -913,7 +1096,12 @@ export function createStripeCheckoutRouter({
         );
 
         if (
-          !isMatchingStripeSession(currentSession, orderId, amountInOre) ||
+          !isMatchingStripeSession(
+            currentSession,
+            orderId,
+            amountInMinorUnits,
+            currency,
+          ) ||
           persistedSession.status !== "open" ||
           !isPayableStripeSession(currentSession)
         ) {
@@ -929,7 +1117,7 @@ export function createStripeCheckoutRouter({
         });
       } catch (error) {
         // ----------------------------------------------------
-        // M. Handle reservation errors
+        // N. Reservation errors
         // ----------------------------------------------------
 
         if (error instanceof StripeReservationError) {
@@ -937,7 +1125,7 @@ export function createStripeCheckoutRouter({
         }
 
         // ----------------------------------------------------
-        // N. Handle concurrent Stripe idempotency requests
+        // O. Concurrent Stripe requests
         // ----------------------------------------------------
 
         if (error?.code === "idempotency_key_in_use") {
@@ -951,7 +1139,22 @@ export function createStripeCheckoutRouter({
         }
 
         // ----------------------------------------------------
-        // O. Handle unexpected failures safely
+        // P. Handle unsupported Stripe payment amounts
+        // ----------------------------------------------------
+
+        if (
+          error?.code === "amount_too_small" ||
+          error?.code === "amount_too_large"
+        ) {
+          return res.status(422).json({
+            code: "PAYMENT_AMOUNT_UNSUPPORTED",
+
+            error: "The order amount is outside the supported payment limits",
+          });
+        }
+
+        // ----------------------------------------------------
+        // Q. Handle unexpected errors safely
         // ----------------------------------------------------
 
         console.error("Stripe Checkout creation failed", {

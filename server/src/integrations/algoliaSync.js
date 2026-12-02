@@ -1,10 +1,17 @@
 import { algoliasearch } from "algoliasearch";
 
+import {
+  currencySchema,
+  moneySchema,
+  toMinorUnits,
+} from "../commerce/commerceService.js";
+
 // ============================================================
-// CONFIGURATION
+// 1. CONFIGURATION
 // ============================================================
 
-const REQUEST_TIMEOUT_MS = 10000;
+const REQUEST_TIMEOUT_MS = 10_000;
+
 const BATCH_SIZE = 100;
 
 const UUID_PATTERN =
@@ -16,6 +23,7 @@ const PRODUCT_COLUMNS = [
   "name",
   "description",
   "price",
+  "currency",
   "stock",
   "image_url",
   "category_id",
@@ -28,7 +36,7 @@ const PRODUCT_COLUMNS = [
 let client = null;
 
 // ============================================================
-// ALGOLIA CLIENT
+// 2. ALGOLIA CLIENT
 // ============================================================
 
 function getIndexName() {
@@ -37,6 +45,7 @@ function getIndexName() {
 
 function getClient() {
   const appId = process.env.ALGOLIA_APP_ID;
+
   const writeKey = process.env.ALGOLIA_WRITE_API_KEY;
 
   if (!appId || !writeKey) {
@@ -51,7 +60,7 @@ function getClient() {
 }
 
 // ============================================================
-// PRODUCT ID VALIDATION
+// 3. PRODUCT ID VALIDATION
 // ============================================================
 
 function normalizeProductId(productId) {
@@ -63,15 +72,23 @@ function normalizeProductId(productId) {
 }
 
 function getProductId(product) {
+  // Support existing object-based consumers and
+  // direct product ID consumers.
+
+  if (typeof product === "string") {
+    return normalizeProductId(product);
+  }
+
   return normalizeProductId(product?.id);
 }
 
 // ============================================================
-// SUPABASE CONFIGURATION
+// 4. SUPABASE CONFIGURATION
 // ============================================================
 
 function getSupabaseConfiguration() {
   const url = process.env.SUPABASE_URL;
+
   const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
 
   if (!url || !serviceKey) {
@@ -80,6 +97,7 @@ function getSupabaseConfiguration() {
 
   const headers = {
     apikey: serviceKey,
+
     Accept: "application/json",
   };
 
@@ -92,12 +110,13 @@ function getSupabaseConfiguration() {
 
   return {
     url: url.replace(/\/+$/, ""),
+
     headers,
   };
 }
 
 // ============================================================
-// FETCH AUTHORITATIVE PRODUCT DATA
+// 5. FETCH AUTHORITATIVE PRODUCT DATA
 // ============================================================
 
 async function fetchProducts(productIds) {
@@ -109,13 +128,19 @@ async function fetchProducts(productIds) {
 
   const params = new URLSearchParams({
     select: PRODUCT_COLUMNS,
+
     id: `in.(${productIds.join(",")})`,
+
+    limit: String(productIds.length),
   });
 
   const response = await fetch(`${url}/rest/v1/products?${params.toString()}`, {
     method: "GET",
+
     headers,
+
     cache: "no-store",
+
     signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
   });
 
@@ -133,20 +158,47 @@ async function fetchProducts(productIds) {
 }
 
 // ============================================================
-// PUBLICATION VALIDATION
+// 6. PUBLICATION VALIDATION
 // ============================================================
 
-function isProductPublishable(product) {
-  return (
-    product?.publication_status === "active" &&
-    Boolean(product.published_at) &&
-    Boolean(product.category_id) &&
-    product.catalog_category?.is_active === true
-  );
+function isProductPublishable(product, currentTime = Date.now()) {
+  if (
+    !product ||
+    product.publication_status !== "active" ||
+    !product.published_at ||
+    !product.category_id ||
+    product.catalog_category?.is_active !== true
+  ) {
+    return false;
+  }
+
+  const publishedAt = Date.parse(product.published_at);
+
+  if (!Number.isFinite(publishedAt) || publishedAt > currentTime) {
+    return false;
+  }
+
+  const currency = currencySchema.safeParse(product.currency);
+
+  if (!currency.success) {
+    return false;
+  }
+
+  const price = moneySchema.safeParse(product.price);
+
+  if (!price.success || price.data <= 0) {
+    return false;
+  }
+
+  if (!Number.isSafeInteger(product.stock) || product.stock < 0) {
+    return false;
+  }
+
+  return true;
 }
 
 // ============================================================
-// COLLECTION AVAILABILITY
+// 7. COLLECTION AVAILABILITY
 // ============================================================
 
 function isCollectionAvailable(collection, currentTime) {
@@ -173,14 +225,12 @@ function isCollectionAvailable(collection, currentTime) {
   return true;
 }
 
-function getAvailableCollections(product) {
+function getAvailableCollections(product, currentTime) {
   const memberships = product.catalog_memberships;
 
   if (!Array.isArray(memberships)) {
     return [];
   }
-
-  const currentTime = Date.now();
 
   return memberships
     .filter((membership) =>
@@ -189,39 +239,33 @@ function getAvailableCollections(product) {
     .sort((first, second) => first.sort_order - second.sort_order)
     .map((membership) => ({
       id: membership.collection.id,
+
       name: membership.collection.name,
+
       slug: membership.collection.slug,
     }));
 }
 
 // ============================================================
-// ALGOLIA RECORD MAPPING
+// 8. ALGOLIA RECORD MAPPING
 // ============================================================
 
-function toAlgoliaRecord(product) {
-  if (!isProductPublishable(product)) {
-    throw new Error("Unpublished products cannot be indexed");
+function toAlgoliaRecord(product, currentTime = Date.now()) {
+  if (!isProductPublishable(product, currentTime)) {
+    throw new Error("Invalid or unpublished products cannot be indexed");
   }
 
-  const price = Number(product.price);
-  const stock = Number(product.stock);
+  const price = moneySchema.parse(product.price);
 
-  if (
-    !Number.isFinite(price) ||
-    price < 0 ||
-    !Number.isInteger(stock) ||
-    stock < 0
-  ) {
-    throw new Error("Invalid product price or stock");
-  }
+  const currency = currencySchema.parse(product.currency);
 
-  const collections = getAvailableCollections(product);
+  const priceMinor = toMinorUnits(price);
+
+  const stock = product.stock;
+
+  const collections = getAvailableCollections(product, currentTime);
 
   const publishedAt = Date.parse(product.published_at);
-
-  if (!Number.isFinite(publishedAt)) {
-    throw new Error("Invalid product publication timestamp");
-  }
 
   return {
     objectID: normalizeProductId(product.id),
@@ -229,24 +273,56 @@ function toAlgoliaRecord(product) {
     article_number: product.article_number ?? null,
 
     name: product.name,
+
     description: product.description ?? "",
 
+    // --------------------------------------------------------
+    // Monetary information
+    // --------------------------------------------------------
+
     price,
+
+    currency,
+
+    price_minor: priceMinor,
+
+    // --------------------------------------------------------
+    // Inventory
+    // --------------------------------------------------------
+
     stock,
 
     in_stock: stock > 0,
 
+    // --------------------------------------------------------
+    // Product image
+    // --------------------------------------------------------
+
     image_url: product.image_url ?? "",
 
+    // --------------------------------------------------------
+    // Category
+    // --------------------------------------------------------
+
     category: product.catalog_category.name,
+
     category_id: product.category_id,
+
     category_slug: product.catalog_category.slug,
+
+    // --------------------------------------------------------
+    // Collections
+    // --------------------------------------------------------
 
     collection_ids: collections.map((collection) => collection.id),
 
     collection_names: collections.map((collection) => collection.name),
 
     collection_slugs: collections.map((collection) => collection.slug),
+
+    // --------------------------------------------------------
+    // Publication
+    // --------------------------------------------------------
 
     publication_status: "active",
 
@@ -257,7 +333,7 @@ function toAlgoliaRecord(product) {
 }
 
 // ============================================================
-// REMOVE PRODUCT FROM INDEX
+// 9. REMOVE PRODUCT FROM INDEX
 // ============================================================
 
 export async function removeProductFromAlgolia(productId) {
@@ -265,19 +341,23 @@ export async function removeProductFromAlgolia(productId) {
 
   const algolia = getClient();
 
+  const indexName = getIndexName();
+
   const result = await algolia.deleteObject({
-    indexName: getIndexName(),
+    indexName,
+
     objectID,
   });
 
   await algolia.waitForTask({
-    indexName: getIndexName(),
+    indexName,
+
     taskID: result.taskID,
   });
 }
 
 // ============================================================
-// SYNCHRONIZE A SINGLE PRODUCT
+// 10. SYNCHRONIZE A SINGLE PRODUCT
 // ============================================================
 
 export async function syncProduct(product) {
@@ -285,28 +365,42 @@ export async function syncProduct(product) {
 
   const products = await fetchProducts([productId]);
 
-  const currentProduct = products.find((item) => item.id === productId);
+  const currentProduct = products.find(
+    (item) => normalizeProductId(item.id) === productId,
+  );
 
-  // Deleted, draft, archived and inactive-category
-  // products must not remain in the search index.
+  const currentTime = Date.now();
 
-  if (!isProductPublishable(currentProduct)) {
+  // Remove products that are:
+  //
+  // - Deleted
+  // - Draft
+  // - Archived
+  // - Scheduled for the future
+  // - Assigned to inactive categories
+  // - Using invalid currency or price information
+
+  if (!isProductPublishable(currentProduct, currentTime)) {
     await removeProductFromAlgolia(productId);
 
     return productId;
   }
 
-  const record = toAlgoliaRecord(currentProduct);
+  const record = toAlgoliaRecord(currentProduct, currentTime);
 
   const algolia = getClient();
 
+  const indexName = getIndexName();
+
   const result = await algolia.saveObject({
-    indexName: getIndexName(),
+    indexName,
+
     body: record,
   });
 
   await algolia.waitForTask({
-    indexName: getIndexName(),
+    indexName,
+
     taskID: result.taskID,
   });
 
@@ -314,7 +408,7 @@ export async function syncProduct(product) {
 }
 
 // ============================================================
-// SYNCHRONIZE PRODUCTS IN BATCHES
+// 11. SYNCHRONIZE PRODUCTS IN BATCHES
 // ============================================================
 
 export async function syncProducts(products) {
@@ -329,6 +423,7 @@ export async function syncProducts(products) {
   const productIds = [...new Set(products.map(getProductId))];
 
   const algolia = getClient();
+
   const indexName = getIndexName();
 
   let synchronizedCount = 0;
@@ -339,15 +434,22 @@ export async function syncProducts(products) {
     const currentProducts = await fetchProducts(batchIds);
 
     const productsById = new Map(
-      currentProducts.map((product) => [product.id, product]),
+      currentProducts.map((product) => [
+        normalizeProductId(product.id),
+
+        product,
+      ]),
     );
+
+    const currentTime = Date.now();
 
     const requests = batchIds.map((productId) => {
       const product = productsById.get(productId);
 
-      if (!isProductPublishable(product)) {
+      if (!isProductPublishable(product, currentTime)) {
         return {
           action: "deleteObject",
+
           body: {
             objectID: productId,
           },
@@ -356,12 +458,14 @@ export async function syncProducts(products) {
 
       return {
         action: "addObject",
-        body: toAlgoliaRecord(product),
+
+        body: toAlgoliaRecord(product, currentTime),
       };
     });
 
     const result = await algolia.batch({
       indexName,
+
       batchWriteParams: {
         requests,
       },
@@ -369,6 +473,7 @@ export async function syncProducts(products) {
 
     await algolia.waitForTask({
       indexName,
+
       taskID: result.taskID,
     });
 
@@ -379,7 +484,7 @@ export async function syncProducts(products) {
 }
 
 // ============================================================
-// SAFE ERROR LOGGING
+// 12. SAFE ERROR LOGGING
 // ============================================================
 
 function logSynchronizationError(operation, error) {
@@ -391,7 +496,7 @@ function logSynchronizationError(operation, error) {
 }
 
 // ============================================================
-// SAFE SINGLE PRODUCT SYNCHRONIZATION
+// 13. SAFE SINGLE PRODUCT SYNCHRONIZATION
 // ============================================================
 
 export async function trySyncProduct(product) {
@@ -400,6 +505,7 @@ export async function trySyncProduct(product) {
 
     return {
       success: true,
+
       warning: null,
     };
   } catch (error) {
@@ -415,7 +521,7 @@ export async function trySyncProduct(product) {
 }
 
 // ============================================================
-// SAFE BULK SYNCHRONIZATION
+// 14. SAFE BULK SYNCHRONIZATION
 // ============================================================
 
 export async function trySyncProducts(products) {
@@ -424,7 +530,9 @@ export async function trySyncProducts(products) {
 
     return {
       success: true,
+
       count,
+
       warning: null,
     };
   } catch (error) {
@@ -432,6 +540,7 @@ export async function trySyncProducts(products) {
 
     return {
       success: false,
+
       count: 0,
 
       warning:
@@ -441,7 +550,7 @@ export async function trySyncProducts(products) {
 }
 
 // ============================================================
-// SAFE PRODUCT REMOVAL
+// 15. SAFE PRODUCT REMOVAL
 // ============================================================
 
 export async function tryRemoveProduct(productId) {
@@ -450,6 +559,7 @@ export async function tryRemoveProduct(productId) {
 
     return {
       success: true,
+
       warning: null,
     };
   } catch (error) {
