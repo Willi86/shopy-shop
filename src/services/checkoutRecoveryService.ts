@@ -24,6 +24,35 @@ const UUID_PATTERN =
 // 2. ERROR HANDLING
 // ============================================================
 
+function getErrorMessage(code: string): string {
+  switch (code) {
+    case "CART_AUTH_REQUIRED":
+    case "CART_AUTH_INVALID":
+      return "Tu sesión de compra ha caducado. Actualiza la página para continuar.";
+
+    case "CART_AUTH_UNAVAILABLE":
+      return "No hemos podido acceder a tu carrito. Inténtalo de nuevo en unos instantes.";
+
+    case "RECOVERY_CONNECTION_FAILED":
+      return "No hemos podido conectar con el servicio de compra. Comprueba tu conexión e inténtalo de nuevo.";
+
+    case "RECOVERY_TIMEOUT":
+      return "Estamos tardando más de lo habitual en recuperar tu pedido. Inténtalo de nuevo en unos instantes.";
+
+    case "INVALID_RECOVERY_REQUEST":
+    case "INVALID_RECOVERY_RESPONSE":
+    case "RECOVERY_ATTEMPT_MISMATCH":
+      return "No hemos podido verificar tu pedido anterior de forma segura.";
+
+    case "CHECKOUT_ATTEMPT_CONFLICT":
+    case "CHECKOUT_AUTHORIZATION_CONFLICT":
+      return "Necesitamos comprobar tu pedido anterior. Contacta con nosotros si necesitas ayuda.";
+
+    default:
+      return "No hemos podido recuperar tu pedido en este momento. Inténtalo de nuevo en unos instantes.";
+  }
+}
+
 export class CheckoutRecoveryError extends Error {
   readonly code: string;
 
@@ -36,9 +65,7 @@ export class CheckoutRecoveryError extends Error {
     statusCode: number,
     retryable = false,
   ) {
-    super(
-      "Kassan är tillfälligt otillgänglig. Försök igen om en liten stund.",
-    );
+    super(getErrorMessage(code));
 
     this.name = "CheckoutRecoveryError";
 
@@ -58,6 +85,16 @@ function isUuid(value: unknown): value is string {
   return (
     typeof value === "string" &&
     UUID_PATTERN.test(value)
+  );
+}
+
+function isTransientStatus(
+  statusCode: number,
+): boolean {
+  return (
+    statusCode === 408 ||
+    statusCode === 429 ||
+    statusCode >= 500
   );
 }
 
@@ -93,7 +130,8 @@ function getErrorCode(value: unknown): string {
     typeof value === "object" &&
     value !== null &&
     "code" in value &&
-    typeof value.code === "string"
+    typeof value.code === "string" &&
+    value.code.length > 0
   ) {
     return value.code;
   }
@@ -106,25 +144,39 @@ function getErrorCode(value: unknown): string {
 // ============================================================
 
 async function getCartAccessToken(): Promise<string> {
-  await ensureCartSession();
+  try {
+    await ensureCartSession();
 
-  const { data, error } = await supabase.auth.getSession();
+    const { data, error } = await supabase.auth.getSession();
 
-  if (
-    error ||
-    !data.session?.access_token
-  ) {
+    const accessToken = data.session?.access_token;
+
+    if (
+      error ||
+      typeof accessToken !== "string" ||
+      accessToken.trim().length === 0
+    ) {
+      throw new CheckoutRecoveryError(
+        "CART_AUTH_REQUIRED",
+        401,
+      );
+    }
+
+    return accessToken;
+  } catch (error) {
+    if (error instanceof CheckoutRecoveryError) {
+      throw error;
+    }
+
     throw new CheckoutRecoveryError(
-      "CART_AUTH_REQUIRED",
-      401,
+      "CART_AUTH_UNAVAILABLE",
+      503,
     );
   }
-
-  return data.session.access_token;
 }
 
 // ============================================================
-// 5. RETRY DELAY
+// 5. ABORTABLE RETRY DELAY
 // ============================================================
 
 function wait(
@@ -185,6 +237,10 @@ async function requestRecovery(
 
   let response: Response;
 
+  // ----------------------------------------------------------
+  // A. Send authenticated recovery request
+  // ----------------------------------------------------------
+
   try {
     response = await fetch(
       `${API_URL}/api/checkout/recover`,
@@ -198,6 +254,8 @@ async function requestRecovery(
         headers: {
           "Content-Type": "application/json",
 
+          Accept: "application/json",
+
           Authorization: `Bearer ${accessToken}`,
         },
 
@@ -208,9 +266,17 @@ async function requestRecovery(
         signal: requestSignal,
       },
     );
-  } catch (error) {
+  } catch {
     if (signal?.aborted) {
-      throw error;
+      signal.throwIfAborted();
+    }
+
+    if (timeoutSignal.aborted) {
+      throw new CheckoutRecoveryError(
+        "RECOVERY_TIMEOUT",
+        408,
+        true,
+      );
     }
 
     throw new CheckoutRecoveryError(
@@ -220,51 +286,79 @@ async function requestRecovery(
     );
   }
 
+  // ----------------------------------------------------------
+  // B. Validate response content type
+  // ----------------------------------------------------------
+
+  const contentType = (
+    response.headers.get("content-type") ?? ""
+  ).toLowerCase();
+
+  if (!contentType.includes("application/json")) {
+    throw new CheckoutRecoveryError(
+      "INVALID_RECOVERY_RESPONSE",
+      response.status,
+      response.ok ||
+        isTransientStatus(response.status),
+    );
+  }
+
+  // ----------------------------------------------------------
+  // C. Parse response
+  // ----------------------------------------------------------
+
   let payload: unknown;
 
   try {
     payload = await response.json();
   } catch {
-    if (signal?.aborted) {
-      signal.throwIfAborted();
+    signal?.throwIfAborted();
+
+    if (timeoutSignal.aborted) {
+      throw new CheckoutRecoveryError(
+        "RECOVERY_TIMEOUT",
+        408,
+        true,
+      );
     }
 
     throw new CheckoutRecoveryError(
       "INVALID_RECOVERY_RESPONSE",
       response.status,
-      response.status >= 500 ||
-        timeoutSignal.aborted,
+      response.ok ||
+        isTransientStatus(response.status),
     );
   }
 
+  signal?.throwIfAborted();
+
   // ----------------------------------------------------------
-  // Handle backend errors
+  // D. Handle backend errors
   // ----------------------------------------------------------
 
   if (!response.ok) {
-    const code = getErrorCode(payload);
-
-    const retryable = response.status === 408 ||
-      response.status === 429 ||
-      response.status >= 500;
-
     throw new CheckoutRecoveryError(
-      code,
+      getErrorCode(payload),
       response.status,
-      retryable,
+      isTransientStatus(response.status),
     );
   }
 
   // ----------------------------------------------------------
-  // Validate successful recovery response
+  // E. Validate successful recovery response
   // ----------------------------------------------------------
 
   if (!isRecoveryResponse(payload)) {
     throw new CheckoutRecoveryError(
       "INVALID_RECOVERY_RESPONSE",
       response.status,
+      true,
     );
   }
+
+  // ----------------------------------------------------------
+  // F. Verify original checkout attempt identity
+  // ----------------------------------------------------------
 
   if (
     payload.originalAttemptId.toLowerCase() !==
@@ -306,6 +400,10 @@ export async function recoverCheckoutAttempt(
 
   const accessToken = await getCartAccessToken();
 
+  // ==========================================================
+  // BOUNDED AUTOMATIC RECOVERY
+  // ==========================================================
+
   for (
     let attempt = 1;
     attempt <= MAX_ATTEMPTS;
@@ -320,9 +418,7 @@ export async function recoverCheckoutAttempt(
         signal,
       );
     } catch (error) {
-      if (signal?.aborted) {
-        throw error;
-      }
+      signal?.throwIfAborted();
 
       if (
         !(error instanceof CheckoutRecoveryError) ||
@@ -331,6 +427,13 @@ export async function recoverCheckoutAttempt(
       ) {
         throw error;
       }
+
+      // Always retry the original checkout attempt.
+      //
+      // The backend is responsible for registering
+      // and returning the replacement attempt.
+      //
+      // Never generate replacement identifiers here.
 
       await wait(
         attempt * 2_000,

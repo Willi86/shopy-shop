@@ -5,6 +5,15 @@ import { useToast } from "../components/ui/useToast";
 import { useAuth } from "../features/auth/useAuth";
 
 import {
+  formatMoney,
+  isMoney,
+  toMinorUnits,
+  fromMinorUnits,
+  STORE_LOCALE,
+  type Currency,
+} from "../lib/commerce";
+
+import {
   getAdminOrders,
   type AdminOrder,
   type FulfillmentStatus,
@@ -21,164 +30,198 @@ import {
 
 import { updateOrderManagement } from "../services/orderManagementService";
 
+// ============================================================
+// TYPES
+// ============================================================
+
 type OrderDraft = {
   orderStatus: OrderStatus;
-  paymentStatus: PaymentStatus;
   fulfillmentStatus: FulfillmentStatus;
   returnStatus: ReturnStatus;
 
   carrier: string;
   trackingNumber: string;
 
-  refundAmount: string;
   adminNote: string;
   historyNote: string;
 };
 
-const orderStatusOptions: {
-  value: OrderStatus;
+type StatusOption<T extends string> = {
+  value: T;
   label: string;
-}[] = [
-  {
-    value: "active",
-    label: "Aktiv",
-  },
-  {
-    value: "completed",
-    label: "Slutförd",
-  },
-  {
-    value: "cancelled",
-    label: "Avbruten",
-  },
+};
+
+// ============================================================
+// STATUS LABELS
+// ============================================================
+
+const orderStatusOptions: StatusOption<OrderStatus>[] = [
+  { value: "active", label: "Activo" },
+  { value: "completed", label: "Completado" },
+  { value: "cancelled", label: "Cancelado" },
 ];
 
-const paymentStatusOptions: {
-  value: PaymentStatus;
-  label: string;
-}[] = [
-  {
-    value: "pending",
-    label: "Väntar på betalning",
-  },
-  {
-    value: "paid",
-    label: "Betald",
-  },
-  {
-    value: "failed",
-    label: "Betalning misslyckades",
-  },
+const paymentStatusOptions: StatusOption<PaymentStatus>[] = [
+  { value: "pending", label: "Pendiente de pago" },
+  { value: "paid", label: "Pagado" },
+  { value: "failed", label: "Pago fallido" },
   {
     value: "partially_refunded",
-    label: "Delvis återbetald",
+    label: "Reembolso parcial",
   },
-  {
-    value: "refunded",
-    label: "Återbetald",
-  },
+  { value: "refunded", label: "Reembolsado" },
 ];
 
-const fulfillmentStatusOptions: {
-  value: FulfillmentStatus;
-  label: string;
-}[] = [
-  {
-    value: "unfulfilled",
-    label: "Ej behandlad",
-  },
-  {
-    value: "processing",
-    label: "Behandlas",
-  },
-  {
-    value: "packed",
-    label: "Packad",
-  },
-  {
-    value: "shipped",
-    label: "Skickad",
-  },
-  {
-    value: "out_for_delivery",
-    label: "Ute för leverans",
-  },
-  {
-    value: "delivered",
-    label: "Levererad",
-  },
+const fulfillmentStatusOptions: StatusOption<FulfillmentStatus>[] = [
+  { value: "unfulfilled", label: "Sin preparar" },
+  { value: "processing", label: "En preparación" },
+  { value: "packed", label: "Empaquetado" },
+  { value: "shipped", label: "Enviado" },
+  { value: "out_for_delivery", label: "En reparto" },
+  { value: "delivered", label: "Entregado" },
 ];
 
-const returnStatusOptions: {
-  value: ReturnStatus;
-  label: string;
-}[] = [
-  {
-    value: "none",
-    label: "Ingen retur",
-  },
-  {
-    value: "requested",
-    label: "Retur begärd",
-  },
-  {
-    value: "approved",
-    label: "Retur godkänd",
-  },
-  {
-    value: "rejected",
-    label: "Retur nekad",
-  },
-  {
-    value: "in_transit",
-    label: "Retur på väg",
-  },
-  {
-    value: "received",
-    label: "Retur mottagen",
-  },
-  {
-    value: "damaged",
-    label: "Returnerad skadad",
-  },
-  {
-    value: "refunded",
-    label: "Retur återbetald",
-  },
+const returnStatusOptions: StatusOption<ReturnStatus>[] = [
+  { value: "none", label: "Sin devolución" },
+  { value: "requested", label: "Solicitada" },
+  { value: "approved", label: "Aprobada" },
+  { value: "rejected", label: "Rechazada" },
+  { value: "in_transit", label: "En tránsito" },
+  { value: "received", label: "Recibida" },
+  { value: "damaged", label: "Producto dañado" },
+  { value: "refunded", label: "Reembolsada" },
   {
     value: "replacement_requested",
-    label: "Ersättningsvara begärd",
+    label: "Sustitución solicitada",
   },
   {
     value: "replacement_sent",
-    label: "Ersättningsvara skickad",
+    label: "Sustitución enviada",
   },
 ];
 
 const historyFieldLabels: Record<OrderHistoryField, string> = {
-  order_status: "Orderstatus",
-  payment_status: "Betalning",
-  fulfillment_status: "Leverans",
-  return_status: "Retur",
-  carrier: "Transportör",
-  tracking_number: "Spårningsnummer",
-  refund_amount: "Återbetalningsbelopp",
-  admin_note: "Adminanteckning",
+  order_status: "Estado del pedido",
+  payment_status: "Estado del pago",
+  fulfillment_status: "Preparación y envío",
+  return_status: "Devolución",
+  carrier: "Transportista",
+  tracking_number: "Número de seguimiento",
+  refund_amount: "Importe reembolsado",
+  admin_note: "Nota interna",
 };
+
+// ============================================================
+// SHARED STYLES
+// ============================================================
+
+const inputClassName =
+  "w-full rounded-xl border border-stone-300 bg-white px-4 py-3 text-sm text-stone-900 outline-none transition focus:border-stone-700 focus:ring-2 focus:ring-stone-700/10 disabled:cursor-not-allowed disabled:bg-stone-100 disabled:text-stone-500";
+
+const secondaryButtonClassName =
+  "inline-flex items-center justify-center rounded-xl border border-stone-300 bg-white px-4 py-2.5 text-sm font-semibold text-stone-700 transition hover:bg-stone-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-stone-700 focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50";
+
+const primaryButtonClassName =
+  "inline-flex items-center justify-center rounded-xl bg-stone-900 px-5 py-3 text-sm font-semibold text-white transition hover:bg-stone-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-stone-700 focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50";
+
+const labelClassName = "mb-2 block text-sm font-semibold text-stone-700";
+
+// ============================================================
+// FORMATTING
+// ============================================================
+
+const DATE_FORMATTER = new Intl.DateTimeFormat(STORE_LOCALE, {
+  dateStyle: "medium",
+  timeStyle: "short",
+  timeZone: "Europe/Madrid",
+});
+
+function formatDate(value: string | null): string {
+  if (!value) {
+    return "—";
+  }
+
+  const date = new Date(value);
+
+  if (!Number.isFinite(date.getTime())) {
+    return "—";
+  }
+
+  return DATE_FORMATTER.format(date);
+}
+
+function getStatusLabel<T extends string>(
+  options: readonly StatusOption<T>[],
+  value: string,
+): string {
+  return options.find((option) => option.value === value)?.label ?? value;
+}
+
+function formatLineTotal(
+  price: number,
+  quantity: number,
+  currency: Currency,
+): string {
+  try {
+    const minorUnits = toMinorUnits(price) * quantity;
+
+    return formatMoney(fromMinorUnits(minorUnits), currency);
+  } catch {
+    return "Importe no válido";
+  }
+}
+
+function formatHistoryValue(
+  field: OrderHistoryField,
+  value: string | null,
+  currency: Currency,
+): string {
+  if (value === null || value === "") {
+    return "—";
+  }
+
+  switch (field) {
+    case "order_status":
+      return getStatusLabel(orderStatusOptions, value);
+
+    case "payment_status":
+      return getStatusLabel(paymentStatusOptions, value);
+
+    case "fulfillment_status":
+      return getStatusLabel(fulfillmentStatusOptions, value);
+
+    case "return_status":
+      return getStatusLabel(returnStatusOptions, value);
+
+    case "refund_amount": {
+      const amount = Number(value);
+
+      return isMoney(amount) ? formatMoney(amount, currency) : value;
+    }
+
+    default:
+      return value;
+  }
+}
+
+// ============================================================
+// ORDER DRAFTS
+// ============================================================
 
 function createDraft(order: AdminOrder): OrderDraft {
   return {
     orderStatus: order.orderStatus,
-    paymentStatus: order.paymentStatus,
+
     fulfillmentStatus: order.fulfillmentStatus,
+
     returnStatus: order.returnStatus,
 
     carrier: order.carrier ?? "",
+
     trackingNumber: order.trackingNumber ?? "",
 
-    refundAmount: order.refundAmount === null ? "" : String(order.refundAmount),
-
     adminNote: order.adminNote ?? "",
+
     historyNote: "",
   };
 }
@@ -189,24 +232,62 @@ function createDraftMap(orders: AdminOrder[]): Record<string, OrderDraft> {
   );
 }
 
-function formatDate(value: string | null): string {
-  if (!value) {
-    return "—";
-  }
-
-  return new Date(value).toLocaleString("sv-SE");
+function isPaidOrder(order: AdminOrder): boolean {
+  return (
+    order.paymentStatus === "paid" ||
+    order.paymentStatus === "partially_refunded"
+  );
 }
 
-function formatHistoryValue(value: string | null): string {
-  if (value === null || value === "") {
-    return "—";
-  }
-
-  return value.replaceAll("_", " ");
+function hasDraftChanges(order: AdminOrder, draft: OrderDraft): boolean {
+  return (
+    draft.orderStatus !== order.orderStatus ||
+    draft.fulfillmentStatus !== order.fulfillmentStatus ||
+    draft.returnStatus !== order.returnStatus ||
+    draft.carrier.trim() !== (order.carrier ?? "") ||
+    draft.trackingNumber.trim() !== (order.trackingNumber ?? "") ||
+    draft.adminNote.trim() !== (order.adminNote ?? "")
+  );
 }
+
+// ============================================================
+// STATUS CARD
+// ============================================================
+
+function StatusCard({
+  label,
+  value,
+  tone = "neutral",
+}: {
+  label: string;
+  value: string;
+  tone?: "neutral" | "success" | "warning" | "info";
+}) {
+  const tones = {
+    neutral: "bg-stone-100 text-stone-800",
+    success: "bg-emerald-50 text-emerald-900",
+    warning: "bg-amber-50 text-amber-900",
+    info: "bg-sky-50 text-sky-900",
+  };
+
+  return (
+    <div className={`rounded-xl px-3 py-3 ${tones[tone]}`}>
+      <p className="text-[11px] font-semibold uppercase tracking-wide opacity-70">
+        {label}
+      </p>
+
+      <p className="mt-1 text-sm font-semibold">{value}</p>
+    </div>
+  );
+}
+
+// ============================================================
+// MAIN PAGE
+// ============================================================
 
 function AdminPage() {
   const { user, role } = useAuth();
+
   const { showToast } = useToast();
 
   const [orders, setOrders] = useState<AdminOrder[]>([]);
@@ -216,6 +297,8 @@ function AdminPage() {
   const [isLoading, setIsLoading] = useState(true);
 
   const [error, setError] = useState<string | null>(null);
+
+  const [reloadVersion, setReloadVersion] = useState(0);
 
   const [savingOrderId, setSavingOrderId] = useState<string | null>(null);
 
@@ -231,39 +314,54 @@ function AdminPage() {
     string | null
   >(null);
 
-  useEffect(() => {
-    let cancelled = false;
+  // ==========================================================
+  // LOAD ORDERS
+  // ==========================================================
 
-    getAdminOrders()
+  useEffect(() => {
+    const controller = new AbortController();
+
+    getAdminOrders(controller.signal)
       .then((data) => {
-        if (cancelled) {
+        if (controller.signal.aborted) {
           return;
         }
 
         setOrders(data);
         setDrafts(createDraftMap(data));
+        setError(null);
       })
-      .catch((error) => {
-        if (cancelled) {
+      .catch((requestError: unknown) => {
+        if (controller.signal.aborted) {
           return;
         }
 
         setError(
-          error instanceof Error ? error.message : "Kunde inte ladda ordrar.",
+          requestError instanceof Error
+            ? requestError.message
+            : "No se han podido cargar los pedidos.",
         );
       })
       .finally(() => {
-        if (cancelled) {
-          return;
+        if (!controller.signal.aborted) {
+          setIsLoading(false);
         }
-
-        setIsLoading(false);
       });
 
     return () => {
-      cancelled = true;
+      controller.abort();
     };
-  }, []);
+  }, [reloadVersion]);
+
+  function refreshOrders() {
+    setError(null);
+    setIsLoading(true);
+    setEditingOrderId(null);
+    setHistoryOrderId(null);
+    setHistoryByOrder({});
+
+    setReloadVersion((current) => current + 1);
+  }
 
   async function reloadOrders() {
     const data = await getAdminOrders();
@@ -275,67 +373,86 @@ function AdminPage() {
   async function reloadOrderHistory(orderId: string) {
     const history = await getOrderHistory(orderId);
 
-    setHistoryByOrder((currentHistory) => ({
-      ...currentHistory,
+    setHistoryByOrder((current) => ({
+      ...current,
       [orderId]: history,
     }));
   }
+
+  // ==========================================================
+  // EDITOR
+  // ==========================================================
 
   function updateDraft<Key extends keyof OrderDraft>(
     orderId: string,
     key: Key,
     value: OrderDraft[Key],
   ) {
-    setDrafts((currentDrafts) => ({
-      ...currentDrafts,
+    setDrafts((current) => {
+      const draft = current[orderId];
 
-      [orderId]: {
-        ...currentDrafts[orderId],
-        [key]: value,
-      },
-    }));
+      if (!draft) {
+        return current;
+      }
+
+      return {
+        ...current,
+
+        [orderId]: {
+          ...draft,
+          [key]: value,
+        },
+      };
+    });
   }
 
   function resetOrderDraft(order: AdminOrder) {
-    setDrafts((currentDrafts) => ({
-      ...currentDrafts,
+    setDrafts((current) => ({
+      ...current,
       [order.id]: createDraft(order),
     }));
   }
 
   function toggleOrderEditor(order: AdminOrder) {
-    if (editingOrderId === order.id) {
-      resetOrderDraft(order);
-      setEditingOrderId(null);
+    if (savingOrderId !== null) {
       return;
     }
 
     resetOrderDraft(order);
 
-    setEditingOrderId(order.id);
+    setEditingOrderId(editingOrderId === order.id ? null : order.id);
   }
 
+  // ==========================================================
+  // HISTORY
+  // ==========================================================
+
   async function toggleOrderHistory(orderId: string) {
+    if (historyLoadingOrderId !== null) {
+      return;
+    }
+
     if (historyOrderId === orderId) {
       setHistoryOrderId(null);
       return;
     }
 
     setHistoryOrderId(orderId);
+    setHistoryLoadingOrderId(orderId);
 
     try {
-      setHistoryLoadingOrderId(orderId);
-
       await reloadOrderHistory(orderId);
-    } catch (error) {
+    } catch (requestError) {
       setHistoryOrderId(null);
 
       showToast({
-        title: "Kunde inte ladda historiken",
+        title: "No se ha podido cargar el historial",
+
         description:
-          error instanceof Error
-            ? error.message
-            : "Ett oväntat fel inträffade.",
+          requestError instanceof Error
+            ? requestError.message
+            : "Ha ocurrido un error inesperado.",
+
         variant: "error",
       });
     } finally {
@@ -343,28 +460,18 @@ function AdminPage() {
     }
   }
 
+  // ==========================================================
+  // SAVE ORDER
+  // ==========================================================
+
   async function handleSaveOrder(order: AdminOrder) {
     const draft = drafts[order.id];
 
-    if (!draft) {
+    if (!draft || savingOrderId !== null || !hasDraftChanges(order, draft)) {
       return;
     }
 
-    let refundAmount: number | null = null;
-
-    if (draft.refundAmount.trim() !== "") {
-      refundAmount = Number(draft.refundAmount);
-
-      if (!Number.isFinite(refundAmount) || refundAmount < 0) {
-        showToast({
-          title: "Ogiltigt återbetalningsbelopp",
-          description: "Ange ett giltigt belopp för återbetalningen.",
-          variant: "error",
-        });
-
-        return;
-      }
-    }
+    let mutationConfirmed = false;
 
     try {
       setSavingOrderId(order.id);
@@ -375,20 +482,29 @@ function AdminPage() {
         currentOrder: order,
 
         orderStatus: draft.orderStatus,
-        paymentStatus: draft.paymentStatus,
+
+        // Payment information is read-only.
+        paymentStatus: order.paymentStatus,
+
         fulfillmentStatus: draft.fulfillmentStatus,
+
         returnStatus: draft.returnStatus,
 
         carrier: draft.carrier.trim() || null,
 
         trackingNumber: draft.trackingNumber.trim() || null,
 
-        refundAmount,
+        // Refund information is read-only.
+        refundAmount: order.refundAmount,
 
         adminNote: draft.adminNote.trim() || null,
 
         note: draft.historyNote.trim() || undefined,
       });
+
+      mutationConfirmed = true;
+
+      setEditingOrderId(null);
 
       await reloadOrders();
 
@@ -396,21 +512,41 @@ function AdminPage() {
         await reloadOrderHistory(order.id);
       }
 
-      setEditingOrderId(null);
-
       showToast({
-        title: "Ordern har uppdaterats",
-        description: "Ändringarna och orderhistoriken har sparats.",
+        title: "Pedido actualizado",
+
+        description: "Los cambios se han guardado correctamente.",
+
         variant: "success",
       });
-    } catch (error) {
+    } catch (requestError) {
+      if (mutationConfirmed) {
+        setError(
+          "El pedido se ha guardado, pero no se ha podido actualizar la información. Recarga los pedidos.",
+        );
+
+        showToast({
+          title: "Pedido guardado",
+
+          description:
+            "Recarga la página para consultar su estado actualizado.",
+
+          variant: "success",
+        });
+
+        return;
+      }
+
       showToast({
-        title: "Kunde inte uppdatera ordern",
+        title: "No se ha podido actualizar el pedido",
+
         description:
-          error instanceof Error
-            ? error.message
-            : "Ett oväntat fel inträffade.",
+          requestError instanceof Error
+            ? requestError.message
+            : "Comprueba el estado del pedido antes de volver a intentarlo.",
+
         variant: "error",
+
         duration: 6000,
       });
     } finally {
@@ -418,66 +554,223 @@ function AdminPage() {
     }
   }
 
+  // ==========================================================
+  // DASHBOARD COUNTS
+  // ==========================================================
+
+  const activeOrders = orders.filter(
+    (order) => order.orderStatus === "active",
+  ).length;
+
+  const pendingPayments = orders.filter(
+    (order) =>
+      order.orderStatus === "active" && order.paymentStatus === "pending",
+  ).length;
+
+  const preparingOrders = orders.filter(
+    (order) =>
+      order.orderStatus === "active" &&
+      isPaidOrder(order) &&
+      (order.fulfillmentStatus === "unfulfilled" ||
+        order.fulfillmentStatus === "processing" ||
+        order.fulfillmentStatus === "packed"),
+  ).length;
+
+  const completedOrders = orders.filter(
+    (order) => order.orderStatus === "completed",
+  ).length;
+
+  // ==========================================================
+  // RENDER
+  // ==========================================================
+
   return (
-    <main className="mx-auto max-w-7xl px-6 py-12">
-      <div className="flex flex-col gap-6 border-b border-slate-200 pb-8 sm:flex-row sm:items-end sm:justify-between">
+    <main className="mx-auto max-w-7xl px-4 py-8 sm:px-6 lg:py-12">
+      {/* PAGE HEADER */}
+
+      <header className="flex flex-col gap-6 border-b border-stone-200 pb-8 lg:flex-row lg:items-end lg:justify-between">
         <div>
-          <p className="text-sm font-bold uppercase tracking-[0.2em] text-slate-500">
-            Adminpanel
+          <p className="text-xs font-semibold uppercase tracking-[0.2em] text-stone-500">
+            SururHome · Administración
           </p>
 
-          <h1 className="mt-2 text-4xl font-bold tracking-tight text-slate-950">
-            Orderhantering
+          <h1 className="mt-2 text-3xl font-semibold tracking-tight text-stone-900 sm:text-4xl">
+            Pedidos
           </h1>
 
-          <p className="mt-3 text-slate-600">Inloggad som {user?.email}</p>
+          <p className="mt-3 text-sm text-stone-600">
+            Gestiona los pedidos, envíos y devoluciones.
+          </p>
+
+          <p className="mt-2 break-all text-xs text-stone-500">
+            {user?.email ? `Sesión: ${user.email}` : "Sesión de administrador"}
+          </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-3">
-          <Link
-            to="/admin/products"
-            className="inline-flex items-center rounded-xl border border-slate-200 bg-white px-4 py-2.5 text-sm font-semibold text-slate-700 transition-[background-color,transform] hover:bg-slate-50 active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-950 focus-visible:ring-offset-2"
-          >
-            Hantera produkter
+          <Link to="/admin/products" className={secondaryButtonClassName}>
+            Gestionar productos
           </Link>
 
-          <span className="inline-flex w-fit rounded-full bg-slate-950 px-3 py-1.5 text-sm font-semibold capitalize text-white">
-            {role}
-          </span>
+          <button
+            type="button"
+            onClick={refreshOrders}
+            disabled={
+              isLoading ||
+              savingOrderId !== null ||
+              historyLoadingOrderId !== null
+            }
+            className={secondaryButtonClassName}
+          >
+            Actualizar
+          </button>
+
+          {role === "admin" && (
+            <span className="rounded-full bg-stone-100 px-3 py-1.5 text-xs font-semibold text-stone-700">
+              Administrador
+            </span>
+          )}
         </div>
-      </div>
+      </header>
+
+      {/* SUMMARY */}
+
+      {!isLoading && !error && (
+        <section
+          aria-label="Resumen de pedidos"
+          className="mt-8 grid grid-cols-2 gap-3 lg:grid-cols-4"
+        >
+          {[
+            {
+              label: "Activos",
+              value: activeOrders,
+            },
+            {
+              label: "Pendientes de pago",
+              value: pendingPayments,
+            },
+            {
+              label: "Por preparar o enviar",
+              value: preparingOrders,
+            },
+            {
+              label: "Completados",
+              value: completedOrders,
+            },
+          ].map((stat) => (
+            <div
+              key={stat.label}
+              className="rounded-2xl border border-stone-200 bg-white p-5"
+            >
+              <p className="text-xs font-medium text-stone-500 sm:text-sm">
+                {stat.label}
+              </p>
+
+              <p className="mt-2 text-3xl font-semibold tabular-nums text-stone-900">
+                {stat.value}
+              </p>
+            </div>
+          ))}
+        </section>
+      )}
+
+      {/* LOADING */}
 
       {isLoading && (
-        <div className="mt-8 space-y-4">
+        <section
+          aria-busy="true"
+          aria-label="Cargando pedidos"
+          className="mt-8 space-y-4"
+        >
           {Array.from({
             length: 3,
           }).map((_, index) => (
             <div
               key={index}
-              className="h-72 animate-pulse rounded-3xl bg-slate-200"
+              className="h-72 animate-pulse rounded-3xl bg-stone-100 motion-reduce:animate-none"
             />
           ))}
-        </div>
+        </section>
       )}
+
+      {/* ERROR */}
 
       {error && (
-        <div className="mt-8 rounded-2xl border border-red-200 bg-red-50 p-5 text-red-700">
-          {error}
-        </div>
+        <section
+          role="alert"
+          className="mt-8 rounded-2xl border border-red-200 bg-red-50 p-5"
+        >
+          <h2 className="font-semibold text-red-900">
+            No se han podido cargar los pedidos
+          </h2>
+
+          <p className="mt-2 text-sm text-red-700">{error}</p>
+
+          <button
+            type="button"
+            onClick={refreshOrders}
+            disabled={isLoading}
+            className={`mt-4 ${secondaryButtonClassName}`}
+          >
+            Volver a intentar
+          </button>
+        </section>
       )}
+
+      {/* EMPTY STATE */}
 
       {!isLoading && !error && orders.length === 0 && (
-        <div className="mt-8 rounded-3xl border border-slate-200 bg-white p-10 text-center">
-          <h2 className="text-xl font-bold text-slate-950">Inga ordrar ännu</h2>
+        <section className="mt-8 rounded-3xl border border-stone-200 bg-white px-6 py-16 text-center">
+          <div
+            aria-hidden="true"
+            className="mx-auto flex size-16 items-center justify-center rounded-2xl bg-stone-100 text-stone-500"
+          >
+            <svg
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.5"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              className="size-8"
+            >
+              <path d="m3 7 9-4 9 4-9 4-9-4Z" />
+              <path d="M3 7v10l9 4 9-4V7" />
+              <path d="M12 11v10" />
+            </svg>
+          </div>
 
-          <p className="mt-2 text-slate-600">
-            Nya beställningar kommer att visas här.
+          <h2 className="mt-5 text-xl font-semibold text-stone-900">
+            Todavía no hay pedidos
+          </h2>
+
+          <p className="mx-auto mt-2 max-w-md text-sm leading-6 text-stone-500">
+            Los nuevos pedidos de SururHome aparecerán aquí automáticamente.
           </p>
-        </div>
+
+          <Link
+            to="/admin/products"
+            className={`mt-6 ${primaryButtonClassName}`}
+          >
+            Gestionar catálogo
+          </Link>
+        </section>
       )}
 
+      {/* ORDERS */}
+
       {!isLoading && !error && orders.length > 0 && (
-        <div className="mt-8 space-y-6">
+        <section className="mt-8 space-y-5">
+          <div className="flex items-center justify-between gap-3">
+            <h2 className="text-lg font-semibold text-stone-900">
+              Todos los pedidos
+            </h2>
+
+            <span className="text-sm text-stone-500">
+              {orders.length} pedidos
+            </span>
+          </div>
+
           {orders.map((order) => {
             const draft = drafts[order.id];
 
@@ -493,245 +786,369 @@ function AdminPage() {
 
             const isHistoryLoading = historyLoadingOrderId === order.id;
 
+            const isCancelled = order.orderStatus === "cancelled";
+
+            const isPaid = isPaidOrder(order);
+
             const orderHistory = historyByOrder[order.id] ?? [];
 
             const shippingFieldsRequired =
               draft.fulfillmentStatus === "shipped" ||
-              draft.fulfillmentStatus === "out_for_delivery" ||
-              draft.fulfillmentStatus === "delivered";
+              draft.fulfillmentStatus === "out_for_delivery";
 
-            const refundFieldRelevant =
-              draft.paymentStatus === "partially_refunded" ||
-              draft.paymentStatus === "refunded" ||
-              draft.returnStatus === "refunded";
+            const hasChanges = hasDraftChanges(order, draft);
+
+            const canSave =
+              hasChanges &&
+              savingOrderId === null &&
+              (!shippingFieldsRequired ||
+                (draft.carrier.trim() !== "" &&
+                  draft.trackingNumber.trim() !== ""));
 
             return (
               <article
                 key={order.id}
-                className="overflow-hidden rounded-3xl border border-slate-200 bg-white shadow-sm"
+                className="overflow-hidden rounded-3xl border border-stone-200 bg-white shadow-sm"
               >
-                <div className="p-6">
+                <div className="p-5 sm:p-6">
+                  {/* ORDER HEADER */}
+
                   <div className="flex flex-col gap-5 xl:flex-row xl:items-start xl:justify-between">
                     <div>
-                      <p className="text-sm font-medium text-slate-500">
-                        Order
+                      <p className="text-xs font-semibold uppercase tracking-wide text-stone-500">
+                        Pedido
                       </p>
 
-                      <p className="mt-1 break-all font-mono text-sm font-semibold text-slate-950">
+                      <p className="mt-1 break-all font-mono text-sm font-semibold text-stone-900">
                         {order.id}
                       </p>
 
-                      <p className="mt-2 text-xs text-slate-500">
-                        Skapad {formatDate(order.createdAt)}
+                      <p className="mt-2 text-xs text-stone-500">
+                        Creado el {formatDate(order.createdAt)}
                       </p>
                     </div>
 
                     <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
-                      <div className="rounded-xl bg-slate-100 px-3 py-2">
-                        <p className="text-[11px] font-bold uppercase tracking-wide text-slate-500">
-                          Order
-                        </p>
+                      <StatusCard
+                        label="Pedido"
+                        value={getStatusLabel(
+                          orderStatusOptions,
+                          order.orderStatus,
+                        )}
+                      />
 
-                        <p className="mt-1 text-sm font-semibold capitalize text-slate-950">
-                          {order.orderStatus.replaceAll("_", " ")}
-                        </p>
-                      </div>
+                      <StatusCard
+                        label="Pago"
+                        value={getStatusLabel(
+                          paymentStatusOptions,
+                          order.paymentStatus,
+                        )}
+                        tone={isPaid ? "success" : "warning"}
+                      />
 
-                      <div className="rounded-xl bg-blue-50 px-3 py-2">
-                        <p className="text-[11px] font-bold uppercase tracking-wide text-blue-600">
-                          Betalning
-                        </p>
+                      <StatusCard
+                        label="Envío"
+                        value={getStatusLabel(
+                          fulfillmentStatusOptions,
+                          order.fulfillmentStatus,
+                        )}
+                        tone="info"
+                      />
 
-                        <p className="mt-1 text-sm font-semibold capitalize text-blue-900">
-                          {order.paymentStatus.replaceAll("_", " ")}
-                        </p>
-                      </div>
-
-                      <div className="rounded-xl bg-amber-50 px-3 py-2">
-                        <p className="text-[11px] font-bold uppercase tracking-wide text-amber-700">
-                          Leverans
-                        </p>
-
-                        <p className="mt-1 text-sm font-semibold capitalize text-amber-900">
-                          {order.fulfillmentStatus.replaceAll("_", " ")}
-                        </p>
-                      </div>
-
-                      <div className="rounded-xl bg-emerald-50 px-3 py-2">
-                        <p className="text-[11px] font-bold uppercase tracking-wide text-emerald-700">
-                          Retur
-                        </p>
-
-                        <p className="mt-1 text-sm font-semibold capitalize text-emerald-900">
-                          {order.returnStatus.replaceAll("_", " ")}
-                        </p>
-                      </div>
+                      <StatusCard
+                        label="Devolución"
+                        value={getStatusLabel(
+                          returnStatusOptions,
+                          order.returnStatus,
+                        )}
+                      />
                     </div>
                   </div>
 
-                  <div className="mt-6 grid gap-6 border-t border-slate-200 pt-6 md:grid-cols-2">
-                    <div>
-                      <h2 className="font-bold text-slate-950">Kund</h2>
+                  {/* CUSTOMER AND ITEMS */}
 
-                      <p className="mt-2 text-slate-700">
+                  <div className="mt-6 grid gap-6 border-t border-stone-200 pt-6 md:grid-cols-2">
+                    <section>
+                      <h3 className="font-semibold text-stone-900">Cliente</h3>
+
+                      <p className="mt-3 text-sm font-medium text-stone-800">
                         {order.customerName}
                       </p>
 
-                      <p className="text-sm text-slate-500">
+                      <p className="mt-1 break-all text-sm text-stone-500">
                         {order.customerEmail}
                       </p>
 
-                      <p className="mt-2 text-sm text-slate-500">
-                        {order.customerAddress}, {order.postalCode} {order.city}
-                      </p>
-                    </div>
+                      <address className="mt-3 text-sm not-italic leading-6 text-stone-600">
+                        {order.customerAddress}
+                        <br />
+                        {order.postalCode} {order.city}
+                        <br />
+                        España
+                      </address>
+                    </section>
 
-                    <div>
-                      <h2 className="font-bold text-slate-950">Produkter</h2>
+                    <section>
+                      <h3 className="font-semibold text-stone-900">
+                        Productos
+                      </h3>
 
-                      <div className="mt-2 space-y-2">
+                      <div className="mt-3 space-y-3">
                         {order.items.map((item) => (
                           <div
                             key={item.id}
-                            className="flex justify-between gap-4 text-sm"
+                            className="flex items-start justify-between gap-4 text-sm"
                           >
-                            <span className="text-slate-600">
-                              {item.productName} × {item.quantity}
-                            </span>
+                            <div>
+                              <p className="text-stone-800">
+                                {item.productName}
+                              </p>
 
-                            <span className="font-semibold text-slate-950">
-                              {(item.price * item.quantity).toLocaleString(
-                                "sv-SE",
-                              )}{" "}
-                              kr
+                              <p className="mt-1 text-xs text-stone-500">
+                                {item.quantity} ×{" "}
+                                {formatMoney(item.price, order.currency)}
+                              </p>
+                            </div>
+
+                            <span className="shrink-0 font-semibold tabular-nums text-stone-900">
+                              {formatLineTotal(
+                                item.price,
+                                item.quantity,
+                                order.currency,
+                              )}
                             </span>
                           </div>
                         ))}
                       </div>
-                    </div>
+
+                      <div className="mt-4 space-y-3 border-t border-stone-200 pt-4">
+                        <div className="flex justify-between gap-3 text-sm">
+                          <span className="text-stone-500">
+                            Gastos de envío
+                          </span>
+
+                          <span className="font-medium tabular-nums text-stone-800">
+                            {order.shippingPrice === null
+                              ? "No disponible"
+                              : order.shippingPrice === 0
+                                ? "Gratis"
+                                : formatMoney(
+                                    order.shippingPrice,
+                                    order.currency,
+                                  )}
+                          </span>
+                        </div>
+
+                        <div className="flex items-center justify-between gap-3">
+                          <span className="font-semibold text-stone-900">
+                            Total
+                          </span>
+
+                          <span className="text-xl font-semibold tabular-nums text-stone-900">
+                            {formatMoney(order.totalPrice, order.currency)}
+                          </span>
+                        </div>
+
+                        {order.refundAmount !== null &&
+                          order.refundAmount > 0 && (
+                            <div className="flex justify-between gap-3 text-sm">
+                              <span className="text-stone-500">
+                                Reembolsado
+                              </span>
+
+                              <span className="font-medium tabular-nums text-stone-700">
+                                {formatMoney(
+                                  order.refundAmount,
+                                  order.currency,
+                                )}
+                              </span>
+                            </div>
+                          )}
+                      </div>
+                    </section>
                   </div>
 
-                  <div className="mt-6 flex flex-col gap-4 border-t border-slate-200 pt-6 lg:flex-row lg:items-end lg:justify-between">
-                    <div>
-                      <p className="text-xs text-slate-500">
-                        Senast uppdaterad {formatDate(order.updatedAt)}
-                      </p>
+                  {/* SHIPPING INFORMATION */}
 
-                      <p className="mt-1 text-lg font-bold text-slate-950">
-                        Totalt: {order.totalPrice.toLocaleString("sv-SE")} kr
-                      </p>
-                    </div>
+                  <section className="mt-6 rounded-2xl bg-stone-50 p-4">
+                    <h3 className="text-sm font-semibold text-stone-900">
+                      Información de envío
+                    </h3>
+
+                    <dl className="mt-4 grid grid-cols-2 gap-4 lg:grid-cols-4">
+                      <div>
+                        <dt className="text-xs text-stone-500">Método</dt>
+
+                        <dd className="mt-1 text-sm font-medium text-stone-800">
+                          {order.shippingMethod === "home"
+                            ? "A domicilio"
+                            : "No disponible"}
+                        </dd>
+                      </div>
+
+                      <div>
+                        <dt className="text-xs text-stone-500">
+                          Transportista
+                        </dt>
+
+                        <dd className="mt-1 text-sm font-medium text-stone-800">
+                          {order.carrier ?? "Sin asignar"}
+                        </dd>
+                      </div>
+
+                      <div>
+                        <dt className="text-xs text-stone-500">Seguimiento</dt>
+
+                        <dd className="mt-1 break-all text-sm font-medium text-stone-800">
+                          {order.trackingNumber ?? "Pendiente"}
+                        </dd>
+                      </div>
+
+                      <div>
+                        <dt className="text-xs text-stone-500">
+                          Entrega estimada
+                        </dt>
+
+                        <dd className="mt-1 text-sm font-medium text-stone-800">
+                          {order.estimatedDeliveryDate
+                            ? formatDate(order.estimatedDeliveryDate)
+                            : "Pendiente"}
+                        </dd>
+                      </div>
+                    </dl>
+                  </section>
+
+                  {/* ORDER ACTIONS */}
+
+                  <div className="mt-6 flex flex-col gap-4 border-t border-stone-200 pt-5 sm:flex-row sm:items-center sm:justify-between">
+                    <p className="text-xs text-stone-500">
+                      Actualizado el {formatDate(order.updatedAt)}
+                    </p>
 
                     <div className="flex flex-wrap gap-2">
                       <button
                         type="button"
+                        aria-expanded={isHistoryOpen}
+                        disabled={historyLoadingOrderId !== null}
                         onClick={() => void toggleOrderHistory(order.id)}
-                        className="inline-flex items-center justify-center rounded-xl border border-slate-300 bg-white px-4 py-2.5 text-sm font-semibold text-slate-700 shadow-sm transition-[background-color,transform] hover:bg-slate-50 active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-950 focus-visible:ring-offset-2"
+                        className={secondaryButtonClassName}
                       >
-                        {isHistoryOpen ? "Dölj historik" : "Visa historik"}
+                        {isHistoryOpen ? "Ocultar historial" : "Ver historial"}
                       </button>
 
                       <button
                         type="button"
-                        disabled={isSaving}
+                        aria-expanded={isEditing}
+                        disabled={savingOrderId !== null}
                         onClick={() => toggleOrderEditor(order)}
-                        className="inline-flex items-center justify-center rounded-xl bg-slate-950 px-4 py-2.5 text-sm font-semibold text-white shadow-sm transition-[background-color,transform,box-shadow] hover:bg-slate-800 hover:shadow active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-950 focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50"
+                        className={primaryButtonClassName}
                       >
-                        {isEditing ? "Stäng redigering" : "Redigera order"}
+                        {isEditing ? "Cerrar edición" : "Gestionar pedido"}
                       </button>
                     </div>
                   </div>
                 </div>
 
+                {/* ORDER HISTORY */}
+
                 {isHistoryOpen && (
-                  <section className="border-t border-slate-200 bg-white px-6 py-6">
+                  <section className="border-t border-stone-200 px-5 py-6 sm:px-6">
                     <div className="flex items-center justify-between gap-4">
                       <div>
-                        <p className="text-sm font-bold uppercase tracking-[0.15em] text-slate-500">
-                          Audit log
+                        <p className="text-xs font-semibold uppercase tracking-wide text-stone-500">
+                          Registro de actividad
                         </p>
 
-                        <h2 className="mt-1 text-xl font-bold text-slate-950">
-                          Orderhistorik
-                        </h2>
+                        <h3 className="mt-1 text-xl font-semibold text-stone-900">
+                          Historial del pedido
+                        </h3>
                       </div>
 
                       {!isHistoryLoading && (
-                        <span className="rounded-full bg-slate-100 px-3 py-1 text-xs font-semibold text-slate-600">
-                          {orderHistory.length} ändringar
+                        <span className="text-xs text-stone-500">
+                          {orderHistory.length} cambios
                         </span>
                       )}
                     </div>
 
                     {isHistoryLoading ? (
-                      <div className="mt-5 space-y-3">
+                      <div aria-busy="true" className="mt-5 space-y-3">
                         {Array.from({
                           length: 3,
                         }).map((_, index) => (
                           <div
                             key={index}
-                            className="h-20 animate-pulse rounded-2xl bg-slate-100"
+                            className="h-20 animate-pulse rounded-2xl bg-stone-100 motion-reduce:animate-none"
                           />
                         ))}
                       </div>
                     ) : orderHistory.length === 0 ? (
-                      <div className="mt-5 rounded-2xl border border-slate-200 bg-slate-50 p-5">
-                        <p className="text-sm text-slate-600">
-                          Det finns ännu ingen sparad historik för den här
-                          ordern.
-                        </p>
-                      </div>
+                      <p className="mt-5 rounded-xl bg-stone-50 p-5 text-sm text-stone-500">
+                        Todavía no hay cambios registrados para este pedido.
+                      </p>
                     ) : (
                       <div className="mt-5 space-y-3">
-                        {orderHistory.map((historyEntry) => (
+                        {orderHistory.map((entry) => (
                           <article
-                            key={historyEntry.id}
-                            className="rounded-2xl border border-slate-200 bg-slate-50 p-4"
+                            key={entry.id}
+                            className="rounded-2xl border border-stone-200 bg-stone-50 p-4"
                           >
                             <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
-                              <div>
-                                <p className="font-semibold text-slate-950">
-                                  {historyFieldLabels[historyEntry.fieldName]}
+                              <div className="min-w-0">
+                                <p className="text-sm font-semibold text-stone-900">
+                                  {historyFieldLabels[entry.fieldName]}
                                 </p>
 
-                                <div className="mt-2 flex flex-wrap items-center gap-2 text-sm">
-                                  <span className="rounded-lg bg-white px-2.5 py-1 text-slate-500">
-                                    {formatHistoryValue(historyEntry.oldValue)}
+                                <div className="mt-2 flex flex-wrap items-center gap-2 wrap-break-word text-sm">
+                                  <span className="max-w-full whitespace-pre-wrap rounded-lg bg-white px-3 py-1.5 text-stone-500">
+                                    {formatHistoryValue(
+                                      entry.fieldName,
+                                      entry.oldValue,
+                                      order.currency,
+                                    )}
                                   </span>
 
                                   <span
                                     aria-hidden="true"
-                                    className="text-slate-400"
+                                    className="text-stone-400"
                                   >
                                     →
                                   </span>
 
-                                  <span className="rounded-lg bg-slate-950 px-2.5 py-1 font-semibold text-white">
-                                    {formatHistoryValue(historyEntry.newValue)}
+                                  <span className="max-w-full whitespace-pre-wrap rounded-lg bg-stone-900 px-3 py-1.5 text-white">
+                                    {formatHistoryValue(
+                                      entry.fieldName,
+                                      entry.newValue,
+                                      order.currency,
+                                    )}
                                   </span>
                                 </div>
                               </div>
 
-                              <time className="shrink-0 text-xs text-slate-500">
-                                {formatDate(historyEntry.createdAt)}
+                              <time
+                                dateTime={entry.createdAt}
+                                className="shrink-0 text-xs text-stone-500"
+                              >
+                                {formatDate(entry.createdAt)}
                               </time>
                             </div>
 
-                            {historyEntry.note && (
-                              <div className="mt-3 border-t border-slate-200 pt-3">
-                                <p className="text-xs font-semibold uppercase tracking-wide text-slate-500">
-                                  Kommentar
+                            {entry.note && (
+                              <div className="mt-3 border-t border-stone-200 pt-3">
+                                <p className="text-xs font-semibold text-stone-500">
+                                  Comentario
                                 </p>
 
-                                <p className="mt-1 text-sm leading-6 text-slate-700">
-                                  {historyEntry.note}
+                                <p className="mt-1 whitespace-pre-wrap wrap-break-word text-sm leading-6 text-stone-700">
+                                  {entry.note}
                                 </p>
                               </div>
                             )}
 
-                            {historyEntry.changedBy && (
-                              <p className="mt-3 break-all text-xs text-slate-400">
-                                Admin: {historyEntry.changedBy}
+                            {(entry.githubAdminId || entry.changedBy) && (
+                              <p className="mt-3 break-all text-xs text-stone-500">
+                                Administrador:{" "}
+                                {entry.githubAdminId ?? entry.changedBy}
                               </p>
                             )}
                           </article>
@@ -741,134 +1158,219 @@ function AdminPage() {
                   </section>
                 )}
 
+                {/* ORDER EDITOR */}
+
                 {isEditing && (
-                  <div className="border-t border-slate-200 bg-slate-50/70 p-6">
+                  <section className="border-t border-stone-200 bg-stone-50 p-5 sm:p-6">
                     <div>
-                      <p className="text-sm font-bold uppercase tracking-[0.15em] text-slate-500">
-                        Hantera order
-                      </p>
+                      <h3 className="text-xl font-semibold text-stone-900">
+                        Gestionar pedido
+                      </h3>
 
-                      <h2 className="mt-1 text-xl font-bold text-slate-950">
-                        Status och leverans
-                      </h2>
-
-                      <p className="mt-2 text-sm text-slate-500">
-                        Ändra bara det som behöver uppdateras och spara sedan
-                        ordern.
+                      <p className="mt-2 text-sm text-stone-500">
+                        Actualiza la preparación, el envío y las notas del
+                        pedido.
                       </p>
                     </div>
 
-                    <div className="mt-6 grid gap-5 md:grid-cols-2 xl:grid-cols-4">
+                    {/* PAYMENT PROTECTION */}
+
+                    <div className="mt-5 rounded-2xl border border-stone-200 bg-white p-4">
+                      <p className="text-sm font-semibold text-stone-900">
+                        Información de pago
+                      </p>
+
+                      <div className="mt-3 grid gap-4 sm:grid-cols-3">
+                        <div>
+                          <p className="text-xs text-stone-500">Estado</p>
+
+                          <p className="mt-1 text-sm font-semibold text-stone-800">
+                            {getStatusLabel(
+                              paymentStatusOptions,
+                              order.paymentStatus,
+                            )}
+                          </p>
+                        </div>
+
+                        <div>
+                          <p className="text-xs text-stone-500">
+                            Importe del pedido
+                          </p>
+
+                          <p className="mt-1 text-sm font-semibold tabular-nums text-stone-800">
+                            {formatMoney(order.totalPrice, order.currency)}
+                          </p>
+                        </div>
+
+                        <div>
+                          <p className="text-xs text-stone-500">
+                            Importe reembolsado
+                          </p>
+
+                          <p className="mt-1 text-sm font-semibold tabular-nums text-stone-800">
+                            {formatMoney(
+                              order.refundAmount ?? 0,
+                              order.currency,
+                            )}
+                          </p>
+                        </div>
+                      </div>
+
+                      <p className="mt-4 border-t border-stone-100 pt-3 text-xs leading-5 text-stone-500">
+                        Los pagos y reembolsos se gestionan mediante Stripe.
+                        Estos datos no pueden modificarse manualmente.
+                      </p>
+                    </div>
+
+                    {isCancelled && (
+                      <p
+                        role="status"
+                        className="mt-4 rounded-xl border border-stone-200 bg-white p-4 text-sm text-stone-600"
+                      >
+                        Este pedido está cancelado. No se puede reabrir ni
+                        preparar.
+                      </p>
+                    )}
+
+                    {/* STATUS FIELDS */}
+
+                    <div className="mt-6 grid gap-5 md:grid-cols-3">
                       <div>
                         <label
                           htmlFor={`order-status-${order.id}`}
-                          className="mb-2 block text-sm font-semibold text-slate-700"
+                          className={labelClassName}
                         >
-                          Orderstatus
+                          Estado del pedido
                         </label>
 
                         <select
                           id={`order-status-${order.id}`}
                           value={draft.orderStatus}
-                          disabled={isSaving}
-                          onChange={(event) =>
-                            updateDraft(
-                              order.id,
-                              "orderStatus",
-                              event.target.value as OrderStatus,
-                            )
-                          }
-                          className="w-full rounded-xl border border-slate-300 bg-white px-3 py-3 text-sm outline-none transition focus:border-slate-950 focus:ring-2 focus:ring-slate-950/10 disabled:cursor-not-allowed disabled:bg-slate-100"
+                          disabled={isSaving || isCancelled}
+                          onChange={(event) => {
+                            const option = orderStatusOptions.find(
+                              (item) => item.value === event.target.value,
+                            );
+
+                            if (option) {
+                              updateDraft(
+                                order.id,
+                                "orderStatus",
+                                option.value,
+                              );
+                            }
+                          }}
+                          className={inputClassName}
                         >
                           {orderStatusOptions.map((option) => (
-                            <option key={option.value} value={option.value}>
+                            <option
+                              key={option.value}
+                              value={option.value}
+                              disabled={
+                                (option.value === "cancelled" &&
+                                  !isCancelled) ||
+                                (option.value === "completed" &&
+                                  (!isPaid ||
+                                    draft.fulfillmentStatus !== "delivered"))
+                              }
+                            >
                               {option.label}
                             </option>
                           ))}
                         </select>
+
+                        <p className="mt-2 text-xs text-stone-500">
+                          La cancelación requiere un proceso específico.
+                        </p>
                       </div>
 
                       <div>
                         <label
-                          htmlFor={`payment-status-${order.id}`}
-                          className="mb-2 block text-sm font-semibold text-slate-700"
+                          htmlFor={`fulfillment-${order.id}`}
+                          className={labelClassName}
                         >
-                          Betalning
+                          Preparación y envío
                         </label>
 
                         <select
-                          id={`payment-status-${order.id}`}
-                          value={draft.paymentStatus}
-                          disabled={isSaving}
-                          onChange={(event) =>
-                            updateDraft(
-                              order.id,
-                              "paymentStatus",
-                              event.target.value as PaymentStatus,
-                            )
-                          }
-                          className="w-full rounded-xl border border-slate-300 bg-white px-3 py-3 text-sm outline-none transition focus:border-slate-950 focus:ring-2 focus:ring-slate-950/10 disabled:cursor-not-allowed disabled:bg-slate-100"
-                        >
-                          {paymentStatusOptions.map((option) => (
-                            <option key={option.value} value={option.value}>
-                              {option.label}
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-
-                      <div>
-                        <label
-                          htmlFor={`fulfillment-status-${order.id}`}
-                          className="mb-2 block text-sm font-semibold text-slate-700"
-                        >
-                          Leverans
-                        </label>
-
-                        <select
-                          id={`fulfillment-status-${order.id}`}
+                          id={`fulfillment-${order.id}`}
                           value={draft.fulfillmentStatus}
-                          disabled={isSaving}
-                          onChange={(event) =>
-                            updateDraft(
-                              order.id,
-                              "fulfillmentStatus",
-                              event.target.value as FulfillmentStatus,
-                            )
-                          }
-                          className="w-full rounded-xl border border-slate-300 bg-white px-3 py-3 text-sm outline-none transition focus:border-slate-950 focus:ring-2 focus:ring-slate-950/10 disabled:cursor-not-allowed disabled:bg-slate-100"
+                          disabled={isSaving || isCancelled}
+                          onChange={(event) => {
+                            const option = fulfillmentStatusOptions.find(
+                              (item) => item.value === event.target.value,
+                            );
+
+                            if (option) {
+                              updateDraft(
+                                order.id,
+                                "fulfillmentStatus",
+                                option.value,
+                              );
+                            }
+                          }}
+                          className={inputClassName}
                         >
                           {fulfillmentStatusOptions.map((option) => (
-                            <option key={option.value} value={option.value}>
+                            <option
+                              key={option.value}
+                              value={option.value}
+                              disabled={
+                                !isPaid &&
+                                option.value !== "unfulfilled" &&
+                                option.value !== order.fulfillmentStatus
+                              }
+                            >
                               {option.label}
                             </option>
                           ))}
                         </select>
+
+                        {!isPaid && (
+                          <p className="mt-2 text-xs text-stone-500">
+                            El pago debe estar confirmado antes de preparar el
+                            pedido.
+                          </p>
+                        )}
                       </div>
 
                       <div>
                         <label
-                          htmlFor={`return-status-${order.id}`}
-                          className="mb-2 block text-sm font-semibold text-slate-700"
+                          htmlFor={`return-${order.id}`}
+                          className={labelClassName}
                         >
-                          Retur
+                          Devolución
                         </label>
 
                         <select
-                          id={`return-status-${order.id}`}
+                          id={`return-${order.id}`}
                           value={draft.returnStatus}
                           disabled={isSaving}
-                          onChange={(event) =>
-                            updateDraft(
-                              order.id,
-                              "returnStatus",
-                              event.target.value as ReturnStatus,
-                            )
-                          }
-                          className="w-full rounded-xl border border-slate-300 bg-white px-3 py-3 text-sm outline-none transition focus:border-slate-950 focus:ring-2 focus:ring-slate-950/10 disabled:cursor-not-allowed disabled:bg-slate-100"
+                          onChange={(event) => {
+                            const option = returnStatusOptions.find(
+                              (item) => item.value === event.target.value,
+                            );
+
+                            if (option) {
+                              updateDraft(
+                                order.id,
+                                "returnStatus",
+                                option.value,
+                              );
+                            }
+                          }}
+                          className={inputClassName}
                         >
                           {returnStatusOptions.map((option) => (
-                            <option key={option.value} value={option.value}>
+                            <option
+                              key={option.value}
+                              value={option.value}
+                              disabled={
+                                option.value === "refunded" &&
+                                order.paymentStatus !== "refunded" &&
+                                order.paymentStatus !== "partially_refunded"
+                              }
+                            >
                               {option.label}
                             </option>
                           ))}
@@ -876,41 +1378,47 @@ function AdminPage() {
                       </div>
                     </div>
 
+                    {/* SHIPPING FIELDS */}
+
                     <div className="mt-6 grid gap-5 md:grid-cols-2">
                       <div>
                         <label
                           htmlFor={`carrier-${order.id}`}
-                          className="mb-2 block text-sm font-semibold text-slate-700"
+                          className={labelClassName}
                         >
-                          Transportör
+                          Transportista
+                          {shippingFieldsRequired ? " *" : ""}
                         </label>
 
                         <input
                           id={`carrier-${order.id}`}
                           type="text"
                           value={draft.carrier}
+                          maxLength={100}
                           disabled={isSaving}
                           required={shippingFieldsRequired}
                           onChange={(event) =>
                             updateDraft(order.id, "carrier", event.target.value)
                           }
-                          placeholder="Ex. PostNord, DHL, UPS"
-                          className="w-full rounded-xl border border-slate-300 bg-white px-4 py-3 outline-none transition focus:border-slate-950 focus:ring-2 focus:ring-slate-950/10 disabled:cursor-not-allowed disabled:bg-slate-100"
+                          placeholder="Correos, SEUR, GLS, DHL..."
+                          className={inputClassName}
                         />
                       </div>
 
                       <div>
                         <label
                           htmlFor={`tracking-${order.id}`}
-                          className="mb-2 block text-sm font-semibold text-slate-700"
+                          className={labelClassName}
                         >
-                          Spårningsnummer
+                          Número de seguimiento
+                          {shippingFieldsRequired ? " *" : ""}
                         </label>
 
                         <input
                           id={`tracking-${order.id}`}
                           type="text"
                           value={draft.trackingNumber}
+                          maxLength={100}
                           disabled={isSaving}
                           required={shippingFieldsRequired}
                           onChange={(event) =>
@@ -920,58 +1428,27 @@ function AdminPage() {
                               event.target.value,
                             )
                           }
-                          placeholder="Spårningsnummer"
-                          className="w-full rounded-xl border border-slate-300 bg-white px-4 py-3 outline-none transition focus:border-slate-950 focus:ring-2 focus:ring-slate-950/10 disabled:cursor-not-allowed disabled:bg-slate-100"
+                          placeholder="Número de seguimiento"
+                          className={inputClassName}
                         />
                       </div>
                     </div>
 
-                    {refundFieldRelevant && (
-                      <div className="mt-5">
-                        <label
-                          htmlFor={`refund-${order.id}`}
-                          className="mb-2 block text-sm font-semibold text-slate-700"
-                        >
-                          Återbetalningsbelopp (kr)
-                        </label>
-
-                        <input
-                          id={`refund-${order.id}`}
-                          type="number"
-                          min="0"
-                          max={order.totalPrice}
-                          step="0.01"
-                          value={draft.refundAmount}
-                          disabled={isSaving}
-                          onChange={(event) =>
-                            updateDraft(
-                              order.id,
-                              "refundAmount",
-                              event.target.value,
-                            )
-                          }
-                          className="w-full max-w-sm rounded-xl border border-slate-300 bg-white px-4 py-3 outline-none transition focus:border-slate-950 focus:ring-2 focus:ring-slate-950/10 disabled:cursor-not-allowed disabled:bg-slate-100"
-                        />
-
-                        <p className="mt-2 text-xs text-slate-500">
-                          Maximalt {order.totalPrice.toLocaleString("sv-SE")}{" "}
-                          kr.
-                        </p>
-                      </div>
-                    )}
+                    {/* NOTES */}
 
                     <div className="mt-6 grid gap-5 md:grid-cols-2">
                       <div>
                         <label
                           htmlFor={`admin-note-${order.id}`}
-                          className="mb-2 block text-sm font-semibold text-slate-700"
+                          className={labelClassName}
                         >
-                          Adminanteckning
+                          Nota interna
                         </label>
 
                         <textarea
                           id={`admin-note-${order.id}`}
                           rows={4}
+                          maxLength={5000}
                           value={draft.adminNote}
                           disabled={isSaving}
                           onChange={(event) =>
@@ -981,22 +1458,28 @@ function AdminPage() {
                               event.target.value,
                             )
                           }
-                          placeholder="Intern information om ordern..."
-                          className="w-full resize-none rounded-xl border border-slate-300 bg-white px-4 py-3 outline-none transition focus:border-slate-950 focus:ring-2 focus:ring-slate-950/10 disabled:cursor-not-allowed disabled:bg-slate-100"
+                          placeholder="Información interna sobre el pedido..."
+                          className={`${inputClassName} resize-y`}
                         />
+
+                        <p className="mt-1 text-right text-xs text-stone-500">
+                          {draft.adminNote.length}
+                          /5000
+                        </p>
                       </div>
 
                       <div>
                         <label
                           htmlFor={`history-note-${order.id}`}
-                          className="mb-2 block text-sm font-semibold text-slate-700"
+                          className={labelClassName}
                         >
-                          Kommentar till ändringen
+                          Motivo del cambio
                         </label>
 
                         <textarea
                           id={`history-note-${order.id}`}
                           rows={4}
+                          maxLength={2000}
                           value={draft.historyNote}
                           disabled={isSaving}
                           onChange={(event) =>
@@ -1006,83 +1489,105 @@ function AdminPage() {
                               event.target.value,
                             )
                           }
-                          placeholder="Ex. Kunden bekräftade retur via e-post."
-                          className="w-full resize-none rounded-xl border border-slate-300 bg-white px-4 py-3 outline-none transition focus:border-slate-950 focus:ring-2 focus:ring-slate-950/10 disabled:cursor-not-allowed disabled:bg-slate-100"
+                          placeholder="Describe el motivo de la actualización..."
+                          className={`${inputClassName} resize-y`}
                         />
 
-                        <p className="mt-2 text-xs text-slate-500">
-                          Sparas tillsammans med ändringen i orderhistoriken.
+                        <p className="mt-2 text-xs text-stone-500">
+                          Se guardará junto con los cambios en el historial del
+                          pedido.
                         </p>
                       </div>
                     </div>
 
-                    <div className="mt-6 grid gap-3 rounded-2xl border border-slate-200 bg-white p-4 text-sm sm:grid-cols-2 lg:grid-cols-4">
-                      <div>
-                        <p className="text-xs font-semibold uppercase text-slate-500">
-                          Betald
-                        </p>
+                    {/* ORDER TIMELINE */}
 
-                        <p className="mt-1 text-slate-700">
-                          {formatDate(order.paidAt)}
-                        </p>
-                      </div>
+                    <section className="mt-6 rounded-2xl border border-stone-200 bg-white p-4">
+                      <h4 className="text-sm font-semibold text-stone-900">
+                        Fechas del pedido
+                      </h4>
 
-                      <div>
-                        <p className="text-xs font-semibold uppercase text-slate-500">
-                          Packad
-                        </p>
+                      <dl className="mt-4 grid grid-cols-2 gap-4 lg:grid-cols-4">
+                        {[
+                          {
+                            label: "Pagado",
+                            value: order.paidAt,
+                          },
+                          {
+                            label: "Empaquetado",
+                            value: order.packedAt,
+                          },
+                          {
+                            label: "Enviado",
+                            value: order.shippedAt,
+                          },
+                          {
+                            label: "Entregado",
+                            value: order.deliveredAt,
+                          },
+                          {
+                            label: "Cancelado",
+                            value: order.cancelledAt,
+                          },
+                          {
+                            label: "Devolución solicitada",
+                            value: order.returnRequestedAt,
+                          },
+                          {
+                            label: "Devolución recibida",
+                            value: order.returnedAt,
+                          },
+                        ].map((event) => (
+                          <div key={event.label}>
+                            <dt className="text-xs font-medium text-stone-500">
+                              {event.label}
+                            </dt>
 
-                        <p className="mt-1 text-slate-700">
-                          {formatDate(order.packedAt)}
-                        </p>
-                      </div>
+                            <dd className="mt-1 text-sm text-stone-800">
+                              {formatDate(event.value)}
+                            </dd>
+                          </div>
+                        ))}
+                      </dl>
+                    </section>
 
-                      <div>
-                        <p className="text-xs font-semibold uppercase text-slate-500">
-                          Skickad
-                        </p>
+                    {/* SAVE ACTIONS */}
 
-                        <p className="mt-1 text-slate-700">
-                          {formatDate(order.shippedAt)}
-                        </p>
-                      </div>
+                    <div className="mt-6 flex flex-col gap-4 border-t border-stone-200 pt-5 sm:flex-row sm:items-center sm:justify-between">
+                      <p aria-live="polite" className="text-xs text-stone-500">
+                        {isSaving
+                          ? "Guardando cambios..."
+                          : hasChanges
+                            ? "Tienes cambios sin guardar."
+                            : "No hay cambios pendientes."}
+                      </p>
 
-                      <div>
-                        <p className="text-xs font-semibold uppercase text-slate-500">
-                          Levererad
-                        </p>
+                      <div className="flex flex-col-reverse gap-3 sm:flex-row">
+                        <button
+                          type="button"
+                          disabled={isSaving || !hasChanges}
+                          onClick={() => resetOrderDraft(order)}
+                          className={secondaryButtonClassName}
+                        >
+                          Restablecer
+                        </button>
 
-                        <p className="mt-1 text-slate-700">
-                          {formatDate(order.deliveredAt)}
-                        </p>
+                        <button
+                          type="button"
+                          disabled={!canSave}
+                          onClick={() => void handleSaveOrder(order)}
+                          className={primaryButtonClassName}
+                        >
+                          {isSaving ? "Guardando..." : "Guardar cambios"}
+                        </button>
                       </div>
                     </div>
-
-                    <div className="mt-6 flex flex-col-reverse gap-3 sm:flex-row sm:justify-end">
-                      <button
-                        type="button"
-                        disabled={isSaving}
-                        onClick={() => resetOrderDraft(order)}
-                        className="rounded-xl border border-slate-300 bg-white px-5 py-3 text-sm font-semibold text-slate-700 transition-[background-color,transform] hover:bg-slate-100 active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-50"
-                      >
-                        Återställ
-                      </button>
-
-                      <button
-                        type="button"
-                        disabled={isSaving}
-                        onClick={() => void handleSaveOrder(order)}
-                        className="rounded-xl bg-slate-950 px-6 py-3 text-sm font-semibold text-white shadow-sm transition-[background-color,transform,box-shadow] hover:bg-slate-800 hover:shadow-md active:scale-[0.98] disabled:cursor-not-allowed disabled:bg-slate-400 disabled:shadow-none disabled:active:scale-100"
-                      >
-                        {isSaving ? "Sparar..." : "Spara ändringar"}
-                      </button>
-                    </div>
-                  </div>
+                  </section>
                 )}
               </article>
             );
           })}
-        </div>
+        </section>
       )}
     </main>
   );

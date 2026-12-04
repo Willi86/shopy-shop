@@ -4,6 +4,13 @@ import { Link, useSearchParams } from "react-router";
 
 import { useCatalog } from "../features/catalog/useCatalog";
 import ProductCard from "../features/products/components/ProductCard";
+import {
+  STORE_CURRENCY,
+  isCurrency,
+  isMoney,
+  type Currency,
+} from "../lib/commerce";
+
 import type { Product } from "../types/product";
 
 // ============================================================
@@ -61,6 +68,7 @@ type ApiProduct = Omit<Product, "imageUrl"> & {
 };
 
 type SearchResponse = {
+  currency: Currency;
   data: ApiProduct[];
 
   pagination: {
@@ -115,9 +123,9 @@ function isApiProduct(value: unknown): value is ApiProduct {
     typeof value.id === "string" &&
     typeof value.name === "string" &&
     typeof value.description === "string" &&
-    typeof value.price === "number" &&
-    Number.isFinite(value.price) &&
-    value.price >= 0 &&
+    isMoney(value.price) &&
+    value.price > 0 &&
+    isCurrency(value.currency) &&
     typeof value.stock === "number" &&
     Number.isInteger(value.stock) &&
     value.stock >= 0 &&
@@ -133,6 +141,7 @@ function isApiProduct(value: unknown): value is ApiProduct {
 function isSearchResponse(value: unknown): value is SearchResponse {
   if (
     !isRecord(value) ||
+    !isCurrency(value.currency) ||
     !Array.isArray(value.data) ||
     !value.data.every(isApiProduct) ||
     !isRecord(value.pagination)
@@ -167,6 +176,7 @@ function mapProduct(product: ApiProduct): Product {
     name: product.name,
     description: product.description,
     price: product.price,
+    currency: product.currency,
     stock: product.stock,
     category: product.category,
     imageUrl: product.image_url ?? "",
@@ -371,6 +381,7 @@ function ProductsPage() {
         const params = new URLSearchParams({
           page: String(page),
           limit: String(PAGE_SIZE),
+          currency: STORE_CURRENCY,
           sort,
         });
 

@@ -2,6 +2,8 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 
 import { Link, useNavigate, useSearchParams } from "react-router";
 
+import { formatMoney, STORE_CURRENCY } from "../lib/commerce";
+
 import { useCart } from "../features/cart/useCart";
 
 import {
@@ -74,13 +76,6 @@ type ConfirmationState =
 // 3. HELPERS
 // ============================================================
 
-function formatPrice(amount: number): string {
-  return new Intl.NumberFormat("sv-SE", {
-    style: "currency",
-    currency: "SEK",
-  }).format(amount);
-}
-
 function wait(duration: number, signal: AbortSignal): Promise<void> {
   return new Promise((resolve) => {
     if (signal.aborted) {
@@ -110,6 +105,7 @@ function isTemporaryError(error: unknown): boolean {
     error instanceof OrderConfirmationError
   ) {
     return (
+      error.statusCode === 0 ||
       error.statusCode === 408 ||
       error.statusCode === 429 ||
       error.statusCode >= 500
@@ -137,8 +133,8 @@ function finalizeConfirmedCheckout(order: OrderConfirmation): void {
   }
 
   try {
-    // Only remove the attempt associated with
-    // this specific confirmed order.
+    // Only remove the checkout attempt associated
+    // with this specific confirmed order.
 
     completeCheckoutAttempt(order.orderId);
   } catch {
@@ -175,7 +171,7 @@ function ContinueShoppingLink() {
       to="/products"
       className="flex min-h-13 w-full items-center justify-center rounded-xl bg-[#3A3531] px-6 py-3.5 text-sm font-semibold text-white transition-colors hover:bg-[#514943] focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[#3A3531]"
     >
-      Fortsätt handla
+      Seguir comprando
       <svg
         aria-hidden="true"
         viewBox="0 0 24 24"
@@ -198,9 +194,9 @@ function SupportLink() {
   return (
     <Link
       to="/contact"
-      className="mt-6 inline-block text-sm text-[#756B65] underline decoration-[#CDB5B1] underline-offset-4 transition-colors hover:text-[#3A3531]"
+      className="mt-6 inline-block rounded-sm text-sm text-[#756B65] underline decoration-[#CDB5B1] underline-offset-4 transition-colors hover:text-[#3A3531] focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[#3A3531]"
     >
-      Behöver du hjälp med din beställning?
+      ¿Necesitas ayuda con tu pedido?
     </Link>
   );
 }
@@ -219,14 +215,20 @@ function LoadingConfirmation({ existingOrder }: { existingOrder: boolean }) {
         />
 
         <h1 className="mt-8 text-2xl font-medium tracking-tight text-[#3A3531] sm:text-3xl">
-          {existingOrder ? "Din beställning" : "Slutför din beställning"}
+          {existingOrder ? "Tu pedido" : "Confirmando tu pedido"}
         </h1>
 
         <p className="mx-auto mt-4 max-w-sm text-sm leading-7 text-[#756B65]">
           {existingOrder
-            ? "Ett ögonblick, vi hämtar din beställning."
-            : "Ett ögonblick, vi förbereder din orderbekräftelse."}
+            ? "Un momento, estamos consultando tu pedido."
+            : "Estamos verificando tu pago y preparando la confirmación de tu pedido."}
         </p>
+
+        {!existingOrder && (
+          <p className="mx-auto mt-3 max-w-sm text-xs leading-6 text-[#756B65]">
+            No es necesario realizar otro pago.
+          </p>
+        )}
       </div>
     </ConfirmationLayout>
   );
@@ -244,26 +246,26 @@ function ConfirmedOrder({ order }: { order: OrderConfirmation }) {
   const isCancelled = order.orderStatus === "cancelled";
 
   const title = isRefunded
-    ? "Din återbetalning"
+    ? "Tu reembolso"
     : isCancelled
-      ? "Din beställning har avbrutits"
+      ? "Tu pedido ha sido cancelado"
       : isPaid
-        ? "Tack för din beställning!"
-        : "Din beställning";
+        ? "¡Gracias por tu pedido!"
+        : "Tu pedido";
 
   const description = isRefunded
-    ? "Betalningen för din beställning har återbetalats."
+    ? "El importe de tu pedido ha sido reembolsado."
     : isCancelled
-      ? "Beställningen är avbruten. Kontakta oss om du har några frågor."
+      ? "Tu pedido ha sido cancelado. Si tienes alguna pregunta, estamos aquí para ayudarte."
       : isPaid
-        ? "Din beställning är bekräftad. Vi ser fram emot att förbereda den åt dig."
-        : "En del av betalningen för din beställning har återbetalats.";
+        ? "Tu pedido está confirmado. Estamos deseando prepararlo para ti."
+        : "Se ha realizado un reembolso parcial del importe de tu pedido.";
 
   const paymentLabel = isRefunded
-    ? "Återbetald"
+    ? "Reembolsado"
     : isPaid
-      ? "Bekräftad"
-      : "Delvis återbetald";
+      ? "Confirmado"
+      : "Reembolso parcial";
 
   const showSuccessIcon = isPaid && !isCancelled;
 
@@ -324,7 +326,7 @@ function ConfirmedOrder({ order }: { order: OrderConfirmation }) {
         <dl>
           <div>
             <dt className="text-xs font-medium uppercase tracking-wider text-[#756B65]">
-              Ordernummer
+              Referencia del pedido
             </dt>
 
             <dd className="mt-2 break-all text-sm font-medium leading-6 text-[#3A3531]">
@@ -332,18 +334,18 @@ function ConfirmedOrder({ order }: { order: OrderConfirmation }) {
             </dd>
           </div>
 
-          <div className="mt-5 flex items-center justify-between gap-4 border-t border-[#E8DDD6] pt-5">
+          <div className="mt-5 flex flex-wrap items-center justify-between gap-3 border-t border-[#E8DDD6] pt-5">
             <dt className="text-sm font-medium text-[#3A3531]">
-              {isPaid ? "Totalt" : "Ursprungligt orderbelopp"}
+              {isPaid ? "Total del pedido" : "Importe original"}
             </dt>
 
-            <dd className="text-xl font-semibold tabular-nums text-[#3A3531]">
-              {formatPrice(order.amount)}
+            <dd className="whitespace-nowrap text-xl font-semibold tabular-nums text-[#3A3531]">
+              {formatMoney(order.amount, STORE_CURRENCY)}
             </dd>
           </div>
 
-          <div className="mt-4 flex items-center justify-between gap-4">
-            <dt className="text-sm text-[#756B65]">Betalning</dt>
+          <div className="mt-4 flex flex-wrap items-center justify-between gap-3">
+            <dt className="text-sm text-[#756B65]">Estado del pago</dt>
 
             <dd
               className={`flex items-center gap-2 text-sm font-medium ${
@@ -378,7 +380,7 @@ function ConfirmedOrder({ order }: { order: OrderConfirmation }) {
       <SupportLink />
 
       <p className="mt-8 border-t border-[#E8DDD6] pt-6 text-xs leading-6 tracking-wide text-[#756B65]">
-        Tack för att du handlar hos SururHome.
+        Gracias por confiar en SururHome.
       </p>
     </ConfirmationLayout>
   );
@@ -393,28 +395,29 @@ function OrderNotice({
   orderId,
 }: {
   status: "pending" | "unavailable" | "unsuccessful";
+
   orderId?: string;
 }) {
   const content = {
     pending: {
-      title: "Vi har tagit emot din beställning",
+      title: "Tu pedido está en proceso",
 
       description:
-        "Din beställning inväntar slutlig bekräftelse. Du får en orderbekräftelse via e-post när betalningen är klar.",
+        "Estamos esperando la confirmación definitiva de tu pago. No necesitas realizar otro pago. Recibirás la confirmación por correo electrónico cuando esté disponible.",
     },
 
     unavailable: {
-      title: "Din beställning",
+      title: "Tu pedido",
 
       description:
-        "Orderinformationen är inte tillgänglig just nu. Vi hjälper dig gärna om du har några frågor.",
+        "No podemos consultar la información de tu pedido en este momento. Si necesitas ayuda, puedes contactar con nosotros.",
     },
 
     unsuccessful: {
-      title: "Beställningen slutfördes inte",
+      title: "El pago no se ha completado",
 
       description:
-        "Din betalning kunde inte slutföras. Du kan återvända till din varukorg eller kontakta oss för hjälp.",
+        "No se ha podido completar el pago de tu pedido. Puedes volver a tu carrito o contactar con nosotros si necesitas ayuda.",
     },
   }[status];
 
@@ -450,7 +453,7 @@ function OrderNotice({
       {orderId && (
         <div className="mt-6 rounded-xl border border-[#E8DDD6] bg-[#FAF5F2] p-4">
           <p className="text-xs uppercase tracking-wider text-[#756B65]">
-            Ordernummer
+            Referencia del pedido
           </p>
 
           <p className="mt-2 break-all text-sm font-medium text-[#3A3531]">
@@ -463,9 +466,9 @@ function OrderNotice({
         {status === "unsuccessful" ? (
           <Link
             to="/cart"
-            className="flex min-h-13 w-full items-center justify-center rounded-xl bg-[#3A3531] px-6 py-3.5 text-sm font-semibold text-white transition-colors hover:bg-[#514943]"
+            className="flex min-h-13 w-full items-center justify-center rounded-xl bg-[#3A3531] px-6 py-3.5 text-sm font-semibold text-white transition-colors hover:bg-[#514943] focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[#3A3531]"
           >
-            Tillbaka till varukorgen
+            Volver al carrito
           </Link>
         ) : (
           <ContinueShoppingLink />
@@ -514,6 +517,11 @@ function OrderVerification({ source }: { source: ConfirmationSource }) {
     let knownOrderId: string | undefined =
       sourceType === "order" ? sourceId : undefined;
 
+    // Avoid repeatedly issuing persistent access
+    // tokens during the same verification process.
+
+    let persistentAccessGranted = false;
+
     // --------------------------------------------------------
     // A. Refresh cart without deleting anything
     // --------------------------------------------------------
@@ -534,9 +542,6 @@ function OrderVerification({ source }: { source: ConfirmationSource }) {
       if (signal.aborted) {
         return;
       }
-
-      // Cleanup is independent of the UI.
-      // Storage failure cannot interrupt confirmation.
 
       finalizeConfirmedCheckout(order);
 
@@ -562,12 +567,10 @@ function OrderVerification({ source }: { source: ConfirmationSource }) {
         return;
       }
 
-      // Persistent order access has already been
+      // Persistent access has already been
       // verified by getOrderConfirmation().
 
       finalizeConfirmedCheckout(order);
-
-      // Display the verified confirmation immediately.
 
       setState({
         status: "confirmed",
@@ -624,14 +627,18 @@ function OrderVerification({ source }: { source: ConfirmationSource }) {
         const authorization = getCheckoutAuthorization(sessionId);
 
         if (!authorization) {
-          setState({
-            status: "unavailable",
-          });
+          if (!signal.aborted) {
+            setState({
+              status: "unavailable",
+            });
+          }
 
           return;
         }
 
-        knownOrderId = authorization.orderId;
+        const authorizedOrderId = authorization.orderId.toLowerCase();
+
+        knownOrderId = authorizedOrderId;
 
         // ====================================================
         // AUTOMATIC PAYMENT VERIFICATION
@@ -660,7 +667,7 @@ function OrderVerification({ source }: { source: ConfirmationSource }) {
               return;
             }
 
-            if (payment.orderId !== authorization.orderId) {
+            if (payment.orderId !== authorizedOrderId) {
               throw new Error("Payment authorization mismatch");
             }
 
@@ -669,18 +676,24 @@ function OrderVerification({ source }: { source: ConfirmationSource }) {
             // ------------------------------------------------
 
             if (payment.status === "paid") {
-              await createOrderAccess(
-                authorization.orderId,
-                authorization.checkoutToken,
-                signal,
-              );
+              if (!persistentAccessGranted) {
+                await createOrderAccess(
+                  authorizedOrderId,
+
+                  authorization.checkoutToken,
+
+                  signal,
+                );
+
+                persistentAccessGranted = true;
+              }
 
               if (signal.aborted) {
                 return;
               }
 
               const order = await getOrderConfirmation(
-                authorization.orderId,
+                authorizedOrderId,
                 signal,
               );
 
@@ -688,7 +701,7 @@ function OrderVerification({ source }: { source: ConfirmationSource }) {
                 return;
               }
 
-              if (order.orderId !== authorization.orderId) {
+              if (order.orderId !== authorizedOrderId) {
                 throw new Error("Order confirmation mismatch");
               }
 
@@ -707,7 +720,7 @@ function OrderVerification({ source }: { source: ConfirmationSource }) {
               payment.status === "cancelled"
             ) {
               // Preserve the checkout attempt.
-              // Do not automatically create another order.
+              // Never automatically create another order.
 
               setState({
                 status: "unsuccessful",
@@ -767,13 +780,13 @@ function OrderVerification({ source }: { source: ConfirmationSource }) {
             setState({
               status: "pending",
 
-              orderId: authorization.orderId,
+              orderId: authorizedOrderId,
             });
           } else {
             setState({
               status: "unavailable",
 
-              orderId: authorization.orderId,
+              orderId: authorizedOrderId,
             });
           }
         }
@@ -851,12 +864,15 @@ function CheckoutSuccessPage() {
     orderId &&
     UUID_PATTERN.test(orderId)
   ) {
+    const normalizedOrderId = orderId.toLowerCase();
+
     return (
       <OrderVerification
-        key={`order:${orderId}`}
+        key={`order:${normalizedOrderId}`}
         source={{
           type: "order",
-          id: orderId,
+
+          id: normalizedOrderId,
         }}
       />
     );
@@ -878,6 +894,7 @@ function CheckoutSuccessPage() {
         key={`stripe:${sessionId}`}
         source={{
           type: "stripe",
+
           id: sessionId,
         }}
       />

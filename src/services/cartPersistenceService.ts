@@ -1,47 +1,199 @@
 import { supabase } from "../lib/supabase";
+import { isCurrency, isMoney } from "../lib/commerce";
 
 import type { CartItem } from "../types/cart";
 import type { Product } from "../types/product";
 
-type CartRow = {
-  id: string;
-  user_id: string;
-};
+// ============================================================
+// 1. CONFIGURATION
+// ============================================================
 
-type CartItemRow = {
-  id: string;
-  quantity: number;
-
-  products: {
-    id: string;
-    name: string;
-    description: string;
-    price: number;
-    image_url: string;
-    stock: number;
-    category: string;
-  } | null;
-};
+const CART_PRODUCT_SELECT = `
+  id,
+  quantity,
+  products (
+    id,
+    name,
+    description,
+    price,
+    currency,
+    image_url,
+    stock,
+    category
+  )
+`;
 
 let ensureCartPromise: Promise<string> | null = null;
 
-function mapProduct(
-  row: NonNullable<CartItemRow["products"]>,
-): Product {
+// ============================================================
+// 2. RUNTIME VALIDATION
+// ============================================================
+
+function isRecord(
+  value: unknown,
+): value is Record<string, unknown> {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    !Array.isArray(value)
+  );
+}
+
+function isUuid(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
+      value,
+    )
+  );
+}
+
+function validateIdentifier(
+  value: string,
+  label: string,
+): void {
+  if (!isUuid(value)) {
+    throw new Error(
+      `El identificador de ${label} no es válido.`,
+    );
+  }
+}
+
+function parseCartId(
+  value: unknown,
+  expectedUserId: string,
+): string {
+  if (
+    !isRecord(value) ||
+    !isUuid(value.id) ||
+    value.user_id !== expectedUserId
+  ) {
+    throw new Error(
+      "Los datos del carrito no son válidos.",
+    );
+  }
+
+  return value.id;
+}
+
+// ============================================================
+// 3. PRODUCT MAPPING
+// ============================================================
+
+function mapProduct(value: unknown): Product {
+  if (!isRecord(value)) {
+    throw new Error(
+      "Los datos del producto no son válidos.",
+    );
+  }
+
+  const {
+    id,
+    name,
+    description,
+    price,
+    currency,
+    image_url,
+    stock,
+    category,
+  } = value;
+
+  if (
+    !isUuid(id) ||
+    typeof name !== "string" ||
+    name.trim().length === 0 ||
+    typeof description !== "string" ||
+    !isMoney(price) ||
+    price <= 0 ||
+    !isCurrency(currency) ||
+    (image_url !== null &&
+      typeof image_url !== "string") ||
+    typeof stock !== "number" ||
+    !Number.isSafeInteger(stock) ||
+    stock < 0 ||
+    typeof category !== "string"
+  ) {
+    throw new Error(
+      "Los datos del producto no son válidos.",
+    );
+  }
+
   return {
-    id: row.id,
-    name: row.name,
-    description: row.description,
-    price: Number(row.price),
-    imageUrl: row.image_url,
-    stock: row.stock,
-    category: row.category,
+    id,
+    name,
+    description,
+    price,
+    currency,
+    imageUrl: image_url ?? "",
+    stock,
+    category,
   };
 }
+
+// ============================================================
+// 4. CART ITEM MAPPING
+// ============================================================
+
+function parseCartItem(
+  value: unknown,
+): CartItem | null {
+  if (!isRecord(value)) {
+    throw new Error(
+      "Los datos del carrito no son válidos.",
+    );
+  }
+
+  const {
+    id,
+    quantity,
+    products,
+  } = value;
+
+  if (
+    !isUuid(id) ||
+    typeof quantity !== "number" ||
+    !Number.isSafeInteger(quantity) ||
+    quantity <= 0
+  ) {
+    throw new Error(
+      "La cantidad del producto no es válida.",
+    );
+  }
+
+  /*
+   * Products that are no longer publicly accessible
+   * may be returned as null by Supabase RLS.
+   */
+  if (products === null) {
+    return null;
+  }
+
+  const product = mapProduct(products);
+
+  const availableQuantity = Math.min(
+    quantity,
+    product.stock,
+  );
+
+  if (availableQuantity <= 0) {
+    return null;
+  }
+
+  return {
+    product,
+    quantity: availableQuantity,
+  };
+}
+
+// ============================================================
+// 5. GET OR CREATE CART
+// ============================================================
 
 async function getOrCreateCart(
   userId: string,
 ): Promise<string> {
+  validateIdentifier(userId, "usuario");
+
   const {
     data: existingCart,
     error: existingCartError,
@@ -53,12 +205,15 @@ async function getOrCreateCart(
 
   if (existingCartError) {
     throw new Error(
-      `Kunde inte läsa varukorgen: ${existingCartError.message}`,
+      "No hemos podido recuperar tu carrito.",
     );
   }
 
   if (existingCart) {
-    return (existingCart as CartRow).id;
+    return parseCartId(
+      existingCart,
+      userId,
+    );
   }
 
   const {
@@ -73,16 +228,18 @@ async function getOrCreateCart(
     .single();
 
   if (!createCartError && createdCart) {
-    return (createdCart as CartRow).id;
+    return parseCartId(
+      createdCart,
+      userId,
+    );
   }
 
   /*
-   * Another initialization may have created the same cart
-   * between our SELECT and INSERT.
+   * Another initialization may have created the cart
+   * between the SELECT and INSERT operations.
    *
-   * Because carts.user_id is unique, PostgreSQL correctly
-   * rejects the duplicate. Instead of treating that as a
-   * fatal error, read the cart that now exists.
+   * The unique constraint on carts.user_id prevents
+   * duplicate carts.
    */
   if (createCartError?.code === "23505") {
     const {
@@ -96,20 +253,24 @@ async function getOrCreateCart(
 
     if (concurrentCartError) {
       throw new Error(
-        `Kunde inte läsa den skapade varukorgen: ${concurrentCartError.message}`,
+        "No hemos podido recuperar el carrito creado.",
       );
     }
 
-    return (concurrentCart as CartRow).id;
+    return parseCartId(
+      concurrentCart,
+      userId,
+    );
   }
 
   throw new Error(
-    `Kunde inte skapa varukorgen: ${
-      createCartError?.message ??
-        "Okänt databasfel."
-    }`,
+    "No hemos podido crear tu carrito.",
   );
 }
+
+// ============================================================
+// 6. INITIALIZE CUSTOMER SESSION
+// ============================================================
 
 async function initializeCartSession(): Promise<string> {
   const {
@@ -119,40 +280,30 @@ async function initializeCartSession(): Promise<string> {
 
   if (sessionError) {
     throw new Error(
-      `Kunde inte läsa kundsessionen: ${sessionError.message}`,
+      "No hemos podido recuperar tu sesión.",
     );
   }
 
-  let currentSession = session;
-
   /*
-   * If there is no Supabase session at all, create the
-   * anonymous guest identity used by the persistent cart.
+   * Create an anonymous guest identity when no
+   * Supabase session exists.
    */
-  if (!currentSession) {
+  if (!session) {
     const {
       data,
       error,
     } = await supabase.auth.signInAnonymously();
 
-    if (error) {
+    if (error || !data.session) {
       throw new Error(
-        `Kunde inte skapa gästsession: ${error.message}`,
-      );
-    }
-
-    currentSession = data.session;
-
-    if (!currentSession) {
-      throw new Error(
-        "Kunde inte skapa en kundsession.",
+        "No hemos podido iniciar tu sesión de invitado.",
       );
     }
   }
 
   /*
-   * Verify the user against Supabase Auth instead of relying
-   * only on the locally cached session object.
+   * Verify the user against Supabase Auth rather than
+   * relying only on locally cached session information.
    */
   let {
     data: userData,
@@ -160,9 +311,8 @@ async function initializeCartSession(): Promise<string> {
   } = await supabase.auth.getUser();
 
   /*
-   * The access token may have become unusable while a refresh
-   * token is still available. Ask Supabase Auth for a fresh
-   * session once before giving up.
+   * Attempt one session refresh if the access token
+   * is no longer usable.
    */
   if (userError || !userData.user) {
     const {
@@ -170,15 +320,12 @@ async function initializeCartSession(): Promise<string> {
       error: refreshError,
     } = await supabase.auth.refreshSession();
 
-    if (refreshError) {
+    if (
+      refreshError ||
+      !refreshedData.session
+    ) {
       throw new Error(
-        `Kunde inte uppdatera kundsessionen: ${refreshError.message}`,
-      );
-    }
-
-    if (!refreshedData.session) {
-      throw new Error(
-        "Kundsessionen kunde inte uppdateras.",
+        "No hemos podido actualizar tu sesión.",
       );
     }
 
@@ -190,10 +337,7 @@ async function initializeCartSession(): Promise<string> {
 
   if (userError || !userData.user) {
     throw new Error(
-      `Kunde inte verifiera kundsessionen: ${
-        userError?.message ??
-          "Ingen användare hittades."
-      }`,
+      "No hemos podido verificar tu sesión.",
     );
   }
 
@@ -202,13 +346,14 @@ async function initializeCartSession(): Promise<string> {
   );
 }
 
+// ============================================================
+// 7. ENSURE CART SESSION
+// ============================================================
+
 export async function ensureCartSession(): Promise<string> {
   /*
-   * All simultaneous callers share the SAME initialization.
-   *
-   * This is important during React development where more
-   * than one component/effect can request cart initialization
-   * almost simultaneously.
+   * Share one initialization promise between
+   * simultaneous callers.
    */
   if (!ensureCartPromise) {
     ensureCartPromise = initializeCartSession().finally(() => {
@@ -219,67 +364,66 @@ export async function ensureCartSession(): Promise<string> {
   return ensureCartPromise;
 }
 
+// ============================================================
+// 8. LOAD PERSISTENT CART
+// ============================================================
+
 export async function loadPersistentCart(
   cartId: string,
 ): Promise<CartItem[]> {
+  validateIdentifier(cartId, "carrito");
+
   const {
     data,
     error,
   } = await supabase
     .from("cart_items")
-    .select(`
-      id,
-      quantity,
-      products (
-        id,
-        name,
-        description,
-        price,
-        image_url,
-        stock,
-        category
-      )
-    `)
+    .select(CART_PRODUCT_SELECT)
     .eq("cart_id", cartId);
 
   if (error) {
     throw new Error(
-      `Kunde inte ladda varukorgen: ${error.message}`,
+      "No hemos podido cargar tu carrito.",
     );
   }
 
-  const rows = data as unknown as CartItemRow[];
-
-  return rows
-    .filter(
-      (
-        row,
-      ): row is CartItemRow & {
-        products: NonNullable<
-          CartItemRow["products"]
-        >;
-      } => row.products !== null,
-    )
-    .map((row) => ({
-      product: mapProduct(
-        row.products,
-      ),
-
-      quantity: Math.min(
-        row.quantity,
-        row.products.stock,
-      ),
-    }))
-    .filter(
-      (item) => item.quantity > 0,
+  if (!Array.isArray(data)) {
+    throw new Error(
+      "Los datos del carrito no son válidos.",
     );
+  }
+
+  const items: CartItem[] = [];
+
+  for (const row of data) {
+    const item = parseCartItem(row);
+
+    if (item !== null) {
+      items.push(item);
+    }
+  }
+
+  return items;
 }
+
+// ============================================================
+// 9. CREATE OR UPDATE CART ITEM
+// ============================================================
 
 export async function upsertCartItem(
   cartId: string,
   productId: string,
   quantity: number,
 ): Promise<void> {
+  validateIdentifier(cartId, "carrito");
+  validateIdentifier(productId, "producto");
+
+  if (!Number.isSafeInteger(quantity)) {
+    throw new Error(
+      "La cantidad del producto no es válida.",
+    );
+  }
+
   if (quantity <= 0) {
     await removeCartItem(
       cartId,
@@ -304,15 +448,22 @@ export async function upsertCartItem(
 
   if (error) {
     throw new Error(
-      `Kunde inte spara varukorgen: ${error.message}`,
+      "No hemos podido guardar los cambios en tu carrito.",
     );
   }
 }
+
+// ============================================================
+// 10. REMOVE CART ITEM
+// ============================================================
 
 export async function removeCartItem(
   cartId: string,
   productId: string,
 ): Promise<void> {
+  validateIdentifier(cartId, "carrito");
+  validateIdentifier(productId, "producto");
+
   const { error } = await supabase
     .from("cart_items")
     .delete()
@@ -321,14 +472,20 @@ export async function removeCartItem(
 
   if (error) {
     throw new Error(
-      `Kunde inte ta bort produkten från varukorgen: ${error.message}`,
+      "No hemos podido eliminar el producto del carrito.",
     );
   }
 }
 
+// ============================================================
+// 11. CLEAR PERSISTENT CART
+// ============================================================
+
 export async function clearPersistentCart(
   cartId: string,
 ): Promise<void> {
+  validateIdentifier(cartId, "carrito");
+
   const { error } = await supabase
     .from("cart_items")
     .delete()
@@ -336,7 +493,7 @@ export async function clearPersistentCart(
 
   if (error) {
     throw new Error(
-      `Kunde inte tömma varukorgen: ${error.message}`,
+      "No hemos podido vaciar tu carrito.",
     );
   }
 }

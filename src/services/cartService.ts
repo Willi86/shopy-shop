@@ -1,152 +1,92 @@
+import {
+  clearPersistentCart,
+  ensureCartSession,
+  loadPersistentCart,
+  removeCartItem,
+  upsertCartItem,
+} from "./cartPersistenceService";
+
 import { supabase } from "../lib/supabase";
 import type { CartItem } from "../types/cart";
-import type { Product } from "../types/product";
 
-type ProductRow = {
-  id: string;
-  name: string;
-  description: string;
-  price: number;
-  image_url: string;
-  stock: number;
-  category: string;
-};
+// ============================================================
+// SURURHOME
+// Cart service
+// ============================================================
 
-type CartItemRow = {
-  id: string;
-  quantity: number;
-  products: ProductRow[];
-};
+// ============================================================
+// 1. GET OR CREATE CART
+// ============================================================
 
-export async function getOrCreateCart(userId: string): Promise<string> {
-  const { data: existingCart, error: selectError } = await supabase
-    .from("carts")
-    .select("id")
-    .eq("user_id", userId)
-    .maybeSingle();
+export async function getOrCreateCart(
+  userId: string,
+): Promise<string> {
+  const {
+    data: { user },
+    error,
+  } = await supabase.auth.getUser();
 
-  if (selectError) {
-    throw new Error(selectError.message);
+  if (error || !user) {
+    throw new Error(
+      "No hemos podido verificar tu sesión.",
+    );
   }
 
-  if (existingCart) {
-    return existingCart.id;
+  if (user.id !== userId) {
+    throw new Error(
+      "No tienes acceso a este carrito.",
+    );
   }
 
-  const { data: newCart, error: insertError } = await supabase
-    .from("carts")
-    .insert({
-      user_id: userId,
-    })
-    .select("id")
-    .single();
-
-  if (insertError) {
-    throw new Error(insertError.message);
-  }
-
-  return newCart.id;
+  return ensureCartSession();
 }
+
+// ============================================================
+// 2. GET CART ITEMS
+// ============================================================
 
 export async function getCartItems(
   cartId: string,
 ): Promise<CartItem[]> {
-  const { data, error } = await supabase
-    .from("cart_items")
-    .select(`
-      id,
-      quantity,
-      products (
-        id,
-        name,
-        description,
-        price,
-        image_url,
-        stock,
-        category
-      )
-    `)
-    .eq("cart_id", cartId);
-
-  if (error) {
-    throw new Error(error.message);
-  }
-
-  const rows = data as CartItemRow[];
-
-  return rows
-    .map((row) => {
-      const productRow = row.products[0];
-
-      if (!productRow) {
-        return null;
-      }
-
-      const product: Product = {
-        id: productRow.id,
-        name: productRow.name,
-        description: productRow.description,
-        price: Number(productRow.price),
-        imageUrl: productRow.image_url,
-        stock: productRow.stock,
-        category: productRow.category,
-      };
-
-      return {
-        product,
-        quantity: row.quantity,
-      };
-    })
-    .filter((item): item is CartItem => item !== null);
+  return loadPersistentCart(cartId);
 }
+
+// ============================================================
+// 3. SAVE CART ITEM
+// ============================================================
 
 export async function saveCartItem(
   cartId: string,
   productId: string,
   quantity: number,
 ): Promise<void> {
-  const { error } = await supabase
-    .from("cart_items")
-    .upsert(
-      {
-        cart_id: cartId,
-        product_id: productId,
-        quantity,
-      },
-      {
-        onConflict: "cart_id,product_id",
-      },
-    );
-
-  if (error) {
-    throw new Error(error.message);
-  }
+  return upsertCartItem(
+    cartId,
+    productId,
+    quantity,
+  );
 }
+
+// ============================================================
+// 4. DELETE CART ITEM
+// ============================================================
 
 export async function deleteCartItem(
   cartId: string,
   productId: string,
 ): Promise<void> {
-  const { error } = await supabase
-    .from("cart_items")
-    .delete()
-    .eq("cart_id", cartId)
-    .eq("product_id", productId);
-
-  if (error) {
-    throw new Error(error.message);
-  }
+  return removeCartItem(
+    cartId,
+    productId,
+  );
 }
+
+// ============================================================
+// 5. CLEAR CART
+// ============================================================
 
 export async function clearCartItems(
   cartId: string,
 ): Promise<void> {
-  const { error } = await supabase
-    .from("cart_items")
-    .delete()
-    .eq("cart_id", cartId);
-
-  if (error) {
-    throw new Error(error.message);
-  }
+  return clearPersistentCart(cartId);
 }

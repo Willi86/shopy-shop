@@ -1064,7 +1064,7 @@ function AdminSupportPage() {
 
             {/* TICKET LIST */}
 
-            <div className="max-h-[720px] overflow-y-auto p-2">
+            <div className="max-h-180 overflow-y-auto p-2">
               {filteredTickets.map((ticket) => {
                 const isSelected = selectedTicketId === ticket.id;
 
@@ -1152,7 +1152,7 @@ function AdminSupportPage() {
                         Consulta #{selectedTicket.ticketNumber}
                       </p>
 
-                      <h2 className="mt-2 break-words font-serif text-3xl">
+                      <h2 className="mt-2 wrap-break-word font-serif text-3xl">
                         {selectedTicket.subject}
                       </h2>
 
@@ -1283,7 +1283,7 @@ function AdminSupportPage() {
 
                   <div
                     aria-busy={isLoadingMessages}
-                    className="min-h-72 max-h-[560px] space-y-5 overflow-y-auto p-4 sm:p-7"
+                    className="min-h-72 max-h-140 space-y-5 overflow-y-auto p-4 sm:p-7"
                   >
                     {conversationError && (
                       <div
@@ -1343,7 +1343,7 @@ function AdminSupportPage() {
                             key={message.id}
                             className="mx-auto max-w-lg rounded-xl bg-[#EDE5E0] px-4 py-3 text-center"
                           >
-                            <p className="whitespace-pre-wrap break-words text-xs text-[#746A65]">
+                            <p className="whitespace-pre-wrap wrap-break-word text-xs text-[#746A65]">
                               {message.message}
                             </p>
 
@@ -1376,7 +1376,7 @@ function AdminSupportPage() {
 
                             <p
                               dir="auto"
-                              className="mt-2 whitespace-pre-wrap break-words text-sm leading-7 [overflow-wrap:anywhere]"
+                              className="mt-2 whitespace-pre-wrap text-sm leading-7 wrap-anywhere"
                             >
                               {message.message}
                             </p>

@@ -8,6 +8,14 @@ import {
   clearPersistentCart,
 } from "../../services/cartPersistenceService";
 
+import {
+  isCurrency,
+  isMoney,
+  toMinorUnits,
+  fromMinorUnits,
+  MAX_MONEY_AMOUNT,
+} from "../../lib/commerce";
+
 import { CartContext, type AddToCartResult } from "./cartContext";
 
 import type { CartItem } from "../../types/cart";
@@ -22,13 +30,73 @@ type CartProviderProps = {
 };
 
 const CART_SYNC_ERROR =
-  "Varukorgen kunde inte synkroniseras. Ladda om sidan och försök igen.";
+  "No hemos podido sincronizar tu carrito. Recarga la página e inténtalo de nuevo.";
 
 const CART_INITIALIZATION_ERROR =
-  "Varukorgen kunde inte laddas. Ladda om sidan och försök igen.";
+  "No hemos podido cargar tu carrito. Recarga la página e inténtalo de nuevo.";
+
+const CART_AMOUNT_ERROR =
+  "El importe de tu carrito supera el límite permitido. Reduce la cantidad de productos.";
+
+const CART_PRODUCT_ERROR =
+  "El carrito contiene información de productos no válida.";
+
+const MAX_CART_MINOR_UNITS = toMinorUnits(MAX_MONEY_AMOUNT);
 
 // ============================================================
-// 2. CART COMPARISON
+// 2. MONETARY CALCULATIONS
+// ============================================================
+
+function isValidCartProduct(product: Product): boolean {
+  return (
+    isCurrency(product.currency) &&
+    isMoney(product.price) &&
+    product.price > 0 &&
+    Number.isSafeInteger(product.stock) &&
+    product.stock >= 0
+  );
+}
+
+function calculateCartMinorUnits(cartItems: CartItem[]): number {
+  let total = 0;
+
+  for (const item of cartItems) {
+    if (
+      !isValidCartProduct(item.product) ||
+      !Number.isSafeInteger(item.quantity) ||
+      item.quantity <= 0
+    ) {
+      throw new Error(CART_PRODUCT_ERROR);
+    }
+
+    const unitPrice = toMinorUnits(item.product.price);
+
+    const lineTotal = unitPrice * item.quantity;
+
+    if (!Number.isSafeInteger(lineTotal)) {
+      throw new Error(CART_AMOUNT_ERROR);
+    }
+
+    total += lineTotal;
+
+    if (!Number.isSafeInteger(total)) {
+      throw new Error(CART_AMOUNT_ERROR);
+    }
+  }
+
+  return total;
+}
+
+function isCartAmountAllowed(cartItems: CartItem[]): boolean {
+  try {
+    return calculateCartMinorUnits(cartItems) <= MAX_CART_MINOR_UNITS;
+  } catch {
+    return false;
+  }
+}
+
+// ============================================================
+// 3. CART COMPARISON
 // ============================================================
 
 function cartsMatch(
@@ -48,8 +116,30 @@ function cartsMatch(
   );
 }
 
+function cartPricesChanged(
+  localItems: CartItem[],
+  persistedItems: CartItem[],
+): boolean {
+  const persistedProducts = new Map(
+    persistedItems.map((item) => [item.product.id, item.product]),
+  );
+
+  return localItems.some((item) => {
+    const persistedProduct = persistedProducts.get(item.product.id);
+
+    if (!persistedProduct) {
+      return true;
+    }
+
+    return (
+      persistedProduct.currency !== item.product.currency ||
+      toMinorUnits(persistedProduct.price) !== toMinorUnits(item.product.price)
+    );
+  });
+}
+
 // ============================================================
-// 3. CART PROVIDER
+// 4. CART PROVIDER
 // ============================================================
 
 export function CartProvider({ children }: CartProviderProps) {
@@ -82,7 +172,7 @@ export function CartProvider({ children }: CartProviderProps) {
   const isMountedRef = useRef(false);
 
   // ==========================================================
-  // 4. SHARED STATE HELPERS
+  // 5. SHARED STATE HELPERS
   // ==========================================================
 
   function updateItems(nextItems: CartItem[]) {
@@ -104,11 +194,15 @@ export function CartProvider({ children }: CartProviderProps) {
   }
 
   function canModifyCart(): boolean {
-    return isHydratedRef.current && cartIdRef.current !== null;
+    return (
+      isHydratedRef.current &&
+      cartIdRef.current !== null &&
+      synchronizationErrorRef.current === null
+    );
   }
 
   // ==========================================================
-  // 5. SERIALIZED DATABASE OPERATIONS
+  // 6. SERIALIZED DATABASE OPERATIONS
   // ==========================================================
 
   function enqueueSync(operation: () => Promise<void>) {
@@ -123,8 +217,10 @@ export function CartProvider({ children }: CartProviderProps) {
         await operation();
       })
       .catch(() => {
-        // Keep the queue operational, but remember that
-        // a database operation failed.
+        /*
+         * Keep the queue operational while recording
+         * the synchronization failure.
+         */
 
         updateSynchronizationError(CART_SYNC_ERROR);
 
@@ -140,8 +236,10 @@ export function CartProvider({ children }: CartProviderProps) {
   }
 
   async function waitForSynchronization() {
-    // Continue waiting if another operation was added
-    // while the previous queue was being processed.
+    /*
+     * Continue waiting if another operation was
+     * added while the previous queue was running.
+     */
 
     while (true) {
       const currentQueue = syncQueueRef.current;
@@ -159,7 +257,7 @@ export function CartProvider({ children }: CartProviderProps) {
   }
 
   // ==========================================================
-  // 6. PERSIST CART CHANGES
+  // 7. PERSIST CART CHANGES
   // ==========================================================
 
   function persistQuantity(productId: string, quantity: number) {
@@ -187,7 +285,7 @@ export function CartProvider({ children }: CartProviderProps) {
   }
 
   // ==========================================================
-  // 7. INITIALIZE PERSISTENT CART
+  // 8. INITIALIZE PERSISTENT CART
   // ==========================================================
 
   useEffect(() => {
@@ -200,6 +298,13 @@ export function CartProvider({ children }: CartProviderProps) {
         const cartId = await ensureCartSession();
 
         const persistedItems = await loadPersistentCart(cartId);
+
+        /*
+         * Validate monetary data before making the
+         * persistent cart available to the UI.
+         */
+
+        calculateCartMinorUnits(persistedItems);
 
         if (cancelled) {
           return;
@@ -247,11 +352,15 @@ export function CartProvider({ children }: CartProviderProps) {
   }, []);
 
   // ==========================================================
-  // 8. ADD PRODUCT
+  // 9. ADD PRODUCT
   // ==========================================================
 
   function addToCart(product: Product): AddToCartResult {
     if (!canModifyCart()) {
+      return "not-ready";
+    }
+
+    if (!isValidCartProduct(product)) {
       return "not-ready";
     }
 
@@ -289,6 +398,10 @@ export function CartProvider({ children }: CartProviderProps) {
           },
         ];
 
+    if (!isCartAmountAllowed(nextItems)) {
+      return "not-ready";
+    }
+
     updateItems(nextItems);
 
     persistQuantity(product.id, nextQuantity);
@@ -297,7 +410,7 @@ export function CartProvider({ children }: CartProviderProps) {
   }
 
   // ==========================================================
-  // 9. INCREASE QUANTITY
+  // 10. INCREASE QUANTITY
   // ==========================================================
 
   function increaseQuantity(productId: string) {
@@ -330,13 +443,17 @@ export function CartProvider({ children }: CartProviderProps) {
         : item,
     );
 
+    if (!isCartAmountAllowed(nextItems)) {
+      return;
+    }
+
     updateItems(nextItems);
 
     persistQuantity(productId, nextQuantity);
   }
 
   // ==========================================================
-  // 10. DECREASE QUANTITY
+  // 11. DECREASE QUANTITY
   // ==========================================================
 
   function decreaseQuantity(productId: string) {
@@ -379,7 +496,7 @@ export function CartProvider({ children }: CartProviderProps) {
   }
 
   // ==========================================================
-  // 11. REMOVE PRODUCT
+  // 12. REMOVE PRODUCT
   // ==========================================================
 
   function removeFromCart(productId: string) {
@@ -395,13 +512,13 @@ export function CartProvider({ children }: CartProviderProps) {
   }
 
   // ==========================================================
-  // 12. MANUAL CART CLEARING
+  // 13. MANUAL CART CLEARING
   // ==========================================================
 
   function clearCart() {
     const cartId = cartIdRef.current;
 
-    if (!cartId || !isHydratedRef.current) {
+    if (!cartId || !canModifyCart()) {
       return;
     }
 
@@ -413,7 +530,7 @@ export function CartProvider({ children }: CartProviderProps) {
   }
 
   // ==========================================================
-  // 13. QUANTITY VALIDATION
+  // 14. QUANTITY VALIDATION
   // ==========================================================
 
   function canIncreaseQuantity(productId: string): boolean {
@@ -421,15 +538,32 @@ export function CartProvider({ children }: CartProviderProps) {
       return false;
     }
 
-    const cartItem = itemsRef.current.find(
-      (item) => item.product.id === productId,
+    const currentItems = itemsRef.current;
+
+    const cartItem = currentItems.find((item) => item.product.id === productId);
+
+    if (!cartItem) {
+      return true;
+    }
+
+    if (cartItem.quantity >= cartItem.product.stock) {
+      return false;
+    }
+
+    const nextItems = currentItems.map((item) =>
+      item.product.id === productId
+        ? {
+            ...item,
+            quantity: item.quantity + 1,
+          }
+        : item,
     );
 
-    return !cartItem || cartItem.quantity < cartItem.product.stock;
+    return isCartAmountAllowed(nextItems);
   }
 
   // ==========================================================
-  // 14. PREPARE CART FOR CHECKOUT
+  // 15. PREPARE CART FOR CHECKOUT
   // ==========================================================
 
   async function prepareCheckout(): Promise<CartItem[]> {
@@ -448,7 +582,7 @@ export function CartProvider({ children }: CartProviderProps) {
     const currentItems = itemsRef.current;
 
     if (currentItems.length === 0) {
-      throw new Error("Din varukorg är tom.");
+      throw new Error("Tu carrito está vacío.");
     }
 
     const persistedItems = await loadPersistentCart(cartId);
@@ -457,7 +591,9 @@ export function CartProvider({ children }: CartProviderProps) {
       currentRevision !== cartRevisionRef.current ||
       pendingOperationsRef.current > 0
     ) {
-      throw new Error("Varukorgen ändrades under kontrollen. Försök igen.");
+      throw new Error(
+        "Tu carrito ha cambiado durante la comprobación. Inténtalo de nuevo.",
+      );
     }
 
     if (synchronizationErrorRef.current) {
@@ -468,31 +604,35 @@ export function CartProvider({ children }: CartProviderProps) {
       updateItems(persistedItems);
 
       throw new Error(
-        "Varukorgen har uppdaterats. Kontrollera dina produkter och försök igen.",
+        "Tu carrito se ha actualizado. Revisa los productos antes de continuar.",
       );
     }
 
-    const pricesChanged = currentItems.some((item) => {
-      const persistedItem = persistedItems.find(
-        (persisted) => persisted.product.id === item.product.id,
-      );
-
-      return persistedItem?.product.price !== item.product.price;
-    });
+    const pricesChanged = cartPricesChanged(currentItems, persistedItems);
 
     updateItems(persistedItems);
 
     if (pricesChanged) {
       throw new Error(
-        "Produktpriserna har uppdaterats. Kontrollera totalsumman innan du fortsätter.",
+        "Los precios o la moneda de los productos han cambiado. Revisa el importe total antes de continuar.",
       );
+    }
+
+    const totalMinorUnits = calculateCartMinorUnits(persistedItems);
+
+    if (totalMinorUnits > MAX_CART_MINOR_UNITS) {
+      throw new Error(CART_AMOUNT_ERROR);
+    }
+
+    if (totalMinorUnits <= 0) {
+      throw new Error(CART_PRODUCT_ERROR);
     }
 
     return persistedItems;
   }
 
   // ==========================================================
-  // 15. REFRESH CART FROM DATABASE
+  // 16. REFRESH CART FROM DATABASE
   // ==========================================================
 
   async function refreshCart(): Promise<void> {
@@ -510,24 +650,30 @@ export function CartProvider({ children }: CartProviderProps) {
 
     const persistedItems = await loadPersistentCart(cartId);
 
-    // Do not overwrite newer local cart changes.
+    /*
+     * Do not overwrite newer local cart changes.
+     */
 
     if (
       currentRevision !== cartRevisionRef.current ||
       pendingOperationsRef.current > 0
     ) {
-      throw new Error("Varukorgen ändrades under uppdateringen. Försök igen.");
+      throw new Error(
+        "Tu carrito ha cambiado durante la actualización. Inténtalo de nuevo.",
+      );
     }
 
     if (synchronizationErrorRef.current) {
       throw new Error(synchronizationErrorRef.current);
     }
 
+    calculateCartMinorUnits(persistedItems);
+
     updateItems(persistedItems);
   }
 
   // ==========================================================
-  // 16. COMPUTED TOTALS
+  // 17. COMPUTED TOTALS
   // ==========================================================
 
   const totalItems = useMemo(
@@ -535,17 +681,28 @@ export function CartProvider({ children }: CartProviderProps) {
     [items],
   );
 
-  const totalPrice = useMemo(
-    () =>
-      items.reduce(
-        (total, item) => total + item.product.price * item.quantity,
-        0,
-      ),
-    [items],
-  );
+  const totalPrice = useMemo(() => {
+    const minorUnits = calculateCartMinorUnits(items);
+
+    /*
+     * Existing carts can exceed the configured limit
+     * after a product price update.
+     *
+     * Preserve the actual subtotal so customers can
+     * remove products instead of losing their cart.
+     *
+     * Checkout independently rejects such amounts.
+     */
+
+    if (minorUnits > MAX_CART_MINOR_UNITS) {
+      return minorUnits / 100;
+    }
+
+    return fromMinorUnits(minorUnits);
+  }, [items]);
 
   // ==========================================================
-  // 17. PROVIDER
+  // 18. PROVIDER
   // ==========================================================
 
   return (

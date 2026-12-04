@@ -1,11 +1,26 @@
+import { isMoney, isStripeCurrency } from "../lib/commerce";
+
+import type { StripeCurrency } from "../lib/commerce";
+
+// ============================================================
+// 1. CONFIGURATION
+// ============================================================
+
 const API_URL = (
-  import.meta.env.VITE_API_URL || "http://localhost:3001"
+  import.meta.env.VITE_API_URL ||
+  "http://localhost:3001"
 ).replace(/\/+$/, "");
+
+const REQUEST_TIMEOUT_MS = 30_000;
 
 const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 const TOKEN_PATTERN = /^[a-f0-9]{64}$/;
+
+// ============================================================
+// 2. TYPES
+// ============================================================
 
 export type OrderPaymentStatus =
   | "paid"
@@ -27,29 +42,80 @@ export type OrderFulfillmentStatus =
 
 export interface OrderConfirmation {
   orderId: string;
+
   amount: number;
-  currency: "sek";
+
+  currency: StripeCurrency;
+
   paymentStatus: OrderPaymentStatus;
+
   orderStatus: OrderStatus;
+
   fulfillmentStatus: OrderFulfillmentStatus;
+
   paidAt: string;
 }
 
 export interface OrderAccessResponse {
   orderId: string;
+
   accessGranted: true;
 }
+
+// ============================================================
+// 3. STRUCTURED ERROR HANDLING
+// ============================================================
 
 export class OrderConfirmationError extends Error {
   readonly statusCode: number;
 
-  constructor(message: string, statusCode: number) {
+  constructor(
+    message: string,
+    statusCode: number,
+  ) {
     super(message);
 
     this.name = "OrderConfirmationError";
+
     this.statusCode = statusCode;
   }
 }
+
+function getApiErrorMessage(
+  statusCode: number,
+): string {
+  switch (statusCode) {
+    case 400:
+      return "No hemos podido verificar los datos de tu pedido.";
+
+    case 401:
+    case 403:
+      return "No hemos podido verificar tu acceso a este pedido.";
+
+    case 404:
+      return "No hemos podido encontrar la confirmación de tu pedido.";
+
+    case 408:
+      return "Estamos tardando más de lo habitual en consultar tu pedido.";
+
+    case 409:
+      return "La confirmación de tu pedido todavía no está disponible. Inténtalo de nuevo en unos instantes.";
+
+    case 429:
+      return "Espera unos instantes antes de volver a consultar tu pedido.";
+
+    default:
+      if (statusCode >= 500) {
+        return "El servicio de confirmación de pedidos no está disponible temporalmente.";
+      }
+
+      return "No hemos podido consultar tu pedido. Inténtalo de nuevo.";
+  }
+}
+
+// ============================================================
+// 4. VALIDATION HELPERS
+// ============================================================
 
 function isRecord(
   value: unknown,
@@ -58,6 +124,15 @@ function isRecord(
     typeof value === "object" &&
     value !== null &&
     !Array.isArray(value)
+  );
+}
+
+function isUuid(
+  value: unknown,
+): value is string {
+  return (
+    typeof value === "string" &&
+    UUID_PATTERN.test(value)
   );
 }
 
@@ -94,68 +169,166 @@ function isFulfillmentStatus(
   );
 }
 
-function validateOrderId(orderId: string): void {
-  if (!UUID_PATTERN.test(orderId)) {
+function isValidPaidAt(
+  value: unknown,
+): value is string {
+  return (
+    typeof value === "string" &&
+    Number.isFinite(Date.parse(value))
+  );
+}
+
+function normalizeOrderId(
+  orderId: string,
+): string {
+  if (!isUuid(orderId)) {
     throw new OrderConfirmationError(
-      "Invalid order ID",
+      "La referencia de tu pedido no es válida.",
       400,
     );
   }
+
+  return orderId.toLowerCase();
 }
+
+function isMatchingOrderId(
+  value: unknown,
+  expectedOrderId: string,
+): boolean {
+  return (
+    isUuid(value) &&
+    value.toLowerCase() === expectedOrderId
+  );
+}
+
+// ============================================================
+// 5. SHARED AUTHENTICATED API REQUEST
+// ============================================================
 
 async function postJson(
   path: string,
   body: Record<string, unknown>,
   signal?: AbortSignal,
 ): Promise<Record<string, unknown>> {
-  const response = await fetch(`${API_URL}${path}`, {
-    method: "POST",
+  signal?.throwIfAborted();
 
-    credentials: "include",
+  const timeoutSignal = AbortSignal.timeout(
+    REQUEST_TIMEOUT_MS,
+  );
 
-    cache: "no-store",
+  const requestSignal = signal
+    ? AbortSignal.any([
+      signal,
+      timeoutSignal,
+    ])
+    : timeoutSignal;
 
-    headers: {
-      "Content-Type": "application/json",
-      Accept: "application/json",
-    },
+  let response: Response;
 
-    body: JSON.stringify(body),
+  // ----------------------------------------------------------
+  // A. Send request
+  // ----------------------------------------------------------
 
-    signal: signal
-      ? AbortSignal.any([
-        signal,
-        AbortSignal.timeout(30_000),
-      ])
-      : AbortSignal.timeout(30_000),
-  });
+  try {
+    response = await fetch(
+      `${API_URL}${path}`,
+      {
+        method: "POST",
 
-  const contentType = response.headers.get("content-type") ?? "";
+        credentials: "include",
+
+        cache: "no-store",
+
+        headers: {
+          "Content-Type": "application/json",
+
+          Accept: "application/json",
+        },
+
+        body: JSON.stringify(body),
+
+        signal: requestSignal,
+      },
+    );
+  } catch {
+    signal?.throwIfAborted();
+
+    if (timeoutSignal.aborted) {
+      throw new OrderConfirmationError(
+        getApiErrorMessage(408),
+        408,
+      );
+    }
+
+    throw new OrderConfirmationError(
+      "No hemos podido conectar con el servicio de pedidos. Comprueba tu conexión e inténtalo de nuevo.",
+      0,
+    );
+  }
+
+  // ----------------------------------------------------------
+  // B. Validate response content type
+  // ----------------------------------------------------------
+
+  const contentType = (
+    response.headers.get("content-type") ?? ""
+  ).toLowerCase();
 
   if (!contentType.includes("application/json")) {
     throw new OrderConfirmationError(
-      "Invalid server response",
-      response.status,
+      response.ok
+        ? "No hemos podido verificar la respuesta del servicio de pedidos."
+        : getApiErrorMessage(response.status),
+      response.ok ? 502 : response.status,
     );
   }
 
-  const result: unknown = await response.json();
+  // ----------------------------------------------------------
+  // C. Parse response
+  // ----------------------------------------------------------
 
-  if (!response.ok) {
-    const message = isRecord(result) &&
-        typeof result.error === "string"
-      ? result.error
-      : "Order confirmation request failed";
+  let result: unknown;
+
+  try {
+    result = await response.json();
+  } catch {
+    signal?.throwIfAborted();
+
+    if (timeoutSignal.aborted) {
+      throw new OrderConfirmationError(
+        getApiErrorMessage(408),
+        408,
+      );
+    }
 
     throw new OrderConfirmationError(
-      message,
+      response.ok
+        ? "No hemos podido verificar la información de tu pedido."
+        : getApiErrorMessage(response.status),
+      response.ok ? 502 : response.status,
+    );
+  }
+
+  signal?.throwIfAborted();
+
+  // ----------------------------------------------------------
+  // D. Handle backend errors
+  // ----------------------------------------------------------
+
+  if (!response.ok) {
+    throw new OrderConfirmationError(
+      getApiErrorMessage(response.status),
       response.status,
     );
   }
+
+  // ----------------------------------------------------------
+  // E. Validate successful response
+  // ----------------------------------------------------------
 
   if (!isRecord(result)) {
     throw new OrderConfirmationError(
-      "Invalid order confirmation response",
+      "No hemos podido verificar la información de tu pedido.",
       502,
     );
   }
@@ -164,7 +337,7 @@ async function postJson(
 }
 
 // ============================================================
-// EXCHANGE TEMPORARY CHECKOUT AUTHORIZATION
+// 6. EXCHANGE TEMPORARY CHECKOUT AUTHORIZATION
 // ============================================================
 
 export async function createOrderAccess(
@@ -172,83 +345,159 @@ export async function createOrderAccess(
   checkoutToken: string,
   signal?: AbortSignal,
 ): Promise<OrderAccessResponse> {
-  validateOrderId(orderId);
+  const normalizedOrderId = normalizeOrderId(orderId);
 
-  if (!TOKEN_PATTERN.test(checkoutToken)) {
+  if (
+    typeof checkoutToken !== "string" ||
+    !TOKEN_PATTERN.test(checkoutToken)
+  ) {
     throw new OrderConfirmationError(
-      "Invalid checkout authorization",
+      "No hemos podido verificar la autorización de tu pedido.",
       400,
     );
   }
 
+  signal?.throwIfAborted();
+
+  // Exchange the temporary checkout token for
+  // persistent order confirmation access.
+  //
+  // The backend is responsible for issuing
+  // and validating the HttpOnly access cookie.
+  //
+  // The frontend must never create or modify
+  // the persistent authorization cookie.
+
   const result = await postJson(
     "/api/orders/access",
     {
-      orderId,
+      orderId: normalizedOrderId,
+
       checkoutToken,
     },
     signal,
   );
 
   if (
-    result.orderId !== orderId ||
+    !isMatchingOrderId(
+      result.orderId,
+      normalizedOrderId,
+    ) ||
     result.accessGranted !== true
   ) {
     throw new OrderConfirmationError(
-      "Invalid order access response",
+      "No hemos podido verificar el acceso a tu pedido.",
       502,
     );
   }
 
   return {
-    orderId,
+    orderId: normalizedOrderId,
+
     accessGranted: true,
   };
 }
 
 // ============================================================
-// RETRIEVE PERSISTENT ORDER CONFIRMATION
+// 7. RETRIEVE PERSISTENT ORDER CONFIRMATION
 // ============================================================
 
 export async function getOrderConfirmation(
   orderId: string,
   signal?: AbortSignal,
 ): Promise<OrderConfirmation> {
-  validateOrderId(orderId);
+  const normalizedOrderId = normalizeOrderId(orderId);
+
+  signal?.throwIfAborted();
+
+  // Only the order identifier is submitted.
+  //
+  // Persistent authorization is provided by
+  // the backend-issued HttpOnly cookie.
+  //
+  // An order identifier alone must never
+  // authorize access to an order.
 
   const result = await postJson(
     "/api/orders/confirmation",
     {
-      orderId,
+      orderId: normalizedOrderId,
     },
     signal,
   );
 
+  const {
+    amount,
+    currency,
+    paymentStatus,
+    orderStatus,
+    fulfillmentStatus,
+    paidAt,
+  } = result;
+
+  // ----------------------------------------------------------
+  // A. Verify order identity
+  // ----------------------------------------------------------
+
   if (
-    result.orderId !== orderId ||
-    typeof result.amount !== "number" ||
-    !Number.isFinite(result.amount) ||
-    result.amount < 0 ||
-    result.currency !== "sek" ||
-    !isPaymentStatus(result.paymentStatus) ||
-    !isOrderStatus(result.orderStatus) ||
-    !isFulfillmentStatus(result.fulfillmentStatus) ||
-    typeof result.paidAt !== "string" ||
-    !Number.isFinite(Date.parse(result.paidAt))
+    !isMatchingOrderId(
+      result.orderId,
+      normalizedOrderId,
+    )
   ) {
     throw new OrderConfirmationError(
-      "Invalid order confirmation data",
+      "No hemos podido verificar la referencia de tu pedido.",
       502,
     );
   }
 
+  // ----------------------------------------------------------
+  // B. Verify monetary information
+  // ----------------------------------------------------------
+
+  if (
+    !isMoney(amount) ||
+    !isStripeCurrency(currency)
+  ) {
+    throw new OrderConfirmationError(
+      "No hemos podido verificar el importe de tu pedido.",
+      502,
+    );
+  }
+
+  // ----------------------------------------------------------
+  // C. Verify payment and order statuses
+  // ----------------------------------------------------------
+
+  if (
+    !isPaymentStatus(paymentStatus) ||
+    !isOrderStatus(orderStatus) ||
+    !isFulfillmentStatus(fulfillmentStatus) ||
+    !isValidPaidAt(paidAt)
+  ) {
+    throw new OrderConfirmationError(
+      "No hemos podido verificar el estado de tu pedido.",
+      502,
+    );
+  }
+
+  // ----------------------------------------------------------
+  // D. Return validated order confirmation
+  // ----------------------------------------------------------
+
   return {
-    orderId,
-    amount: result.amount,
-    currency: result.currency,
-    paymentStatus: result.paymentStatus,
-    orderStatus: result.orderStatus,
-    fulfillmentStatus: result.fulfillmentStatus,
-    paidAt: result.paidAt,
+    orderId: normalizedOrderId,
+
+    amount,
+
+    currency,
+
+    paymentStatus,
+
+    orderStatus,
+
+    fulfillmentStatus,
+
+    paidAt,
   };
 }

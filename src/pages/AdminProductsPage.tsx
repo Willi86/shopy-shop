@@ -10,6 +10,13 @@ import {
 import { Link } from "react-router";
 
 import {
+  formatMoney,
+  isMoney,
+  MAX_MONEY_AMOUNT,
+  type Currency,
+} from "../lib/commerce";
+
+import {
   getAdminProducts,
   getAdminCatalog,
   createAdminProduct,
@@ -59,10 +66,6 @@ const STATUS_STYLES: Record<ProductPublicationStatus, string> = {
   archived: "bg-[#CBD5D6] text-[#425354]",
 };
 
-const PRICE_FORMATTER = new Intl.NumberFormat("es-ES", {
-  style: "currency",
-  currency: "SEK",
-});
 
 const INPUT_CLASS =
   "w-full rounded-xl border border-[#DED5CF] bg-white px-4 py-3 text-sm text-[#3A3531] outline-none transition focus:border-[#9B7C70] focus:ring-2 focus:ring-[#CDB5B1]/40 disabled:opacity-60";
@@ -93,8 +96,11 @@ function getErrorMessage(error: unknown): string {
     : "Se ha producido un error inesperado.";
 }
 
-function formatPrice(price: number): string {
-  return PRICE_FORMATTER.format(price);
+function formatPrice(
+  price: number,
+  currency: Currency,
+): string {
+  return formatMoney(price, currency);
 }
 
 async function loadAllProducts(signal?: AbortSignal): Promise<AdminProduct[]> {
@@ -415,16 +421,8 @@ function AdminProductsPage() {
       return "La descripción no puede superar los 20.000 caracteres.";
     }
 
-    if (
-      !Number.isFinite(form.price) ||
-      form.price < 0 ||
-      form.price > 99999999.99
-    ) {
-      return "Introduce un precio válido.";
-    }
-
-    if (Math.abs(form.price * 100 - Math.round(form.price * 100)) > 0.00001) {
-      return "El precio puede tener como máximo dos decimales.";
+    if (!isMoney(form.price) || form.price <= 0) {
+      return "Introduce un precio en euros superior a cero, con un máximo de dos decimales y dentro del importe permitido.";
     }
 
     if (
@@ -1025,15 +1023,15 @@ function AdminProductsPage() {
                       htmlFor="product-price"
                       className="mb-2 block text-sm font-medium"
                     >
-                      Precio (SEK)
+                      Precio (EUR)
                     </label>
 
                     <input
                       id="product-price"
                       type="number"
                       inputMode="decimal"
-                      min={0}
-                      max={99999999.99}
+                      min={0.01}
+                      max={MAX_MONEY_AMOUNT}
                       step="0.01"
                       required
                       value={form.price}
@@ -1332,7 +1330,7 @@ function AdminProductsPage() {
                         )}
 
                         <p className="mt-3 text-xl font-semibold tabular-nums">
-                          {formatPrice(product.price)}
+                          {formatPrice(product.price, product.currency)}
                         </p>
 
                         <p

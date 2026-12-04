@@ -1,4 +1,11 @@
+import { isCurrency, isMoney } from "../lib/commerce";
+
 import type { CreateOrderInput } from "./orderService";
+
+// ============================================================
+// SURURHOME
+// Persistent checkout attempt management
+// ============================================================
 
 // ============================================================
 // 1. CONFIGURATION
@@ -11,23 +18,43 @@ const UUID_PATTERN =
 
 const HASH_PATTERN = /^[a-f0-9]{64}$/;
 
+const SPANISH_POSTAL_CODE_PATTERN = /^(?:0[1-9]|[1-4]\d|5[0-2])\d{3}$/;
+
+const EXCLUDED_DELIVERY_PROVINCES = new Set([
+  "07",
+  "35",
+  "38",
+  "51",
+  "52",
+]);
+
+const MAX_CART_ITEMS = 100;
+
+const MAX_ITEM_QUANTITY = 100;
+
 // ============================================================
 // 2. TYPES
 // ============================================================
 
 export type CheckoutAttempt = {
   attemptId: string;
+
   requestHash: string;
+
   createdAt: number;
+
   orderId?: string;
 
   previousAttemptId?: string;
+
   previousOrderId?: string;
 };
 
 export type CheckoutAttemptReplacement = {
   originalAttemptId: string;
+
   originalOrderId: string;
+
   replacementAttemptId: string;
 };
 
@@ -37,27 +64,74 @@ type CheckoutAttemptErrorCode =
   | "ATTEMPT_CONFLICT"
   | "ORDER_CONFLICT"
   | "INVALID_REPLACEMENT"
-  | "REPLACEMENT_CONFLICT";
+  | "REPLACEMENT_CONFLICT"
+  | "INVALID_CHECKOUT"
+  | "INVALID_CART"
+  | "INVALID_CURRENCY"
+  | "INVALID_POSTAL_CODE"
+  | "SHIPPING_UNAVAILABLE"
+  | "CRYPTO_UNAVAILABLE";
+
+// ============================================================
+// 3. CUSTOMER-FRIENDLY ERROR MESSAGES
+// ============================================================
+
+const ERROR_MESSAGES: Record<
+  CheckoutAttemptErrorCode,
+  string
+> = {
+  STORAGE_UNAVAILABLE:
+    "No hemos podido guardar tu sesión de compra. Comprueba la configuración de tu navegador e inténtalo de nuevo.",
+
+  INVALID_STORED_ATTEMPT:
+    "No hemos podido verificar tu sesión de compra anterior. Contacta con nosotros si necesitas ayuda.",
+
+  ATTEMPT_CONFLICT:
+    "Los datos de tu pedido han cambiado. Necesitamos comprobar tu pedido anterior antes de continuar.",
+
+  ORDER_CONFLICT:
+    "No hemos podido verificar la referencia de tu pedido. Contacta con nosotros para que podamos ayudarte.",
+
+  INVALID_REPLACEMENT:
+    "No hemos podido recuperar tu pedido anterior de forma segura.",
+
+  REPLACEMENT_CONFLICT:
+    "No hemos podido verificar la recuperación de tu pedido. Contacta con nosotros si necesitas ayuda.",
+
+  INVALID_CHECKOUT: "Comprueba tus datos antes de continuar con el pedido.",
+
+  INVALID_CART: "Revisa los productos de tu carrito antes de continuar.",
+
+  INVALID_CURRENCY:
+    "No hemos podido verificar la moneda de tu pedido. Actualiza tu carrito.",
+
+  INVALID_POSTAL_CODE: "Introduce un código postal español válido.",
+
+  SHIPPING_UNAVAILABLE:
+    "Actualmente solo realizamos envíos a domicilio en España peninsular.",
+
+  CRYPTO_UNAVAILABLE:
+    "No hemos podido iniciar una sesión de compra segura. Utiliza un navegador actualizado y una conexión segura.",
+};
+
+// ============================================================
+// 4. STRUCTURED CHECKOUT ATTEMPT ERROR
+// ============================================================
 
 export class CheckoutAttemptError extends Error {
   readonly code: CheckoutAttemptErrorCode;
 
   constructor(code: CheckoutAttemptErrorCode) {
-    super(
-      code === "ATTEMPT_CONFLICT" ||
-        code === "ORDER_CONFLICT" ||
-        code === "REPLACEMENT_CONFLICT"
-        ? "Kontakta oss så hjälper vi dig att fortsätta med din beställning."
-        : "Kassan är tillfälligt otillgänglig. Försök igen om en liten stund.",
-    );
+    super(ERROR_MESSAGES[code]);
 
     this.name = "CheckoutAttemptError";
+
     this.code = code;
   }
 }
 
 // ============================================================
-// 3. VALIDATION
+// 5. VALIDATION HELPERS
 // ============================================================
 
 function isUuid(value: unknown): value is string {
@@ -131,12 +205,172 @@ function isCheckoutAttempt(
 }
 
 // ============================================================
-// 4. REQUEST FINGERPRINT
+// 6. VALIDATE CHECKOUT REQUEST
+// ============================================================
+
+function validateCheckoutRequest(
+  order: CreateOrderInput,
+): void {
+  // ----------------------------------------------------------
+  // A. Customer information
+  // ----------------------------------------------------------
+
+  if (
+    !order.customerName.trim() ||
+    !order.customerEmail.trim() ||
+    !order.customerAddress.trim() ||
+    !order.city.trim()
+  ) {
+    throw new CheckoutAttemptError(
+      "INVALID_CHECKOUT",
+    );
+  }
+
+  // ----------------------------------------------------------
+  // B. Delivery method
+  // ----------------------------------------------------------
+
+  if (
+    order.shippingMethod !== "home" ||
+    order.pickupPointId !== undefined
+  ) {
+    throw new CheckoutAttemptError(
+      "SHIPPING_UNAVAILABLE",
+    );
+  }
+
+  // ----------------------------------------------------------
+  // C. Spanish postal code
+  // ----------------------------------------------------------
+
+  const postalCode = order.postalCode.trim();
+
+  if (
+    !SPANISH_POSTAL_CODE_PATTERN.test(postalCode)
+  ) {
+    throw new CheckoutAttemptError(
+      "INVALID_POSTAL_CODE",
+    );
+  }
+
+  const province = postalCode.slice(0, 2);
+
+  if (
+    EXCLUDED_DELIVERY_PROVINCES.has(province)
+  ) {
+    throw new CheckoutAttemptError(
+      "SHIPPING_UNAVAILABLE",
+    );
+  }
+
+  // ----------------------------------------------------------
+  // D. Cart contents
+  // ----------------------------------------------------------
+
+  if (
+    !Array.isArray(order.items) ||
+    order.items.length === 0 ||
+    order.items.length > MAX_CART_ITEMS
+  ) {
+    throw new CheckoutAttemptError(
+      "INVALID_CART",
+    );
+  }
+
+  const productIds = new Set<string>();
+
+  for (const item of order.items) {
+    if (!isUuid(item.product.id)) {
+      throw new CheckoutAttemptError(
+        "INVALID_CART",
+      );
+    }
+
+    const productId = item.product.id.toLowerCase();
+
+    if (
+      productIds.has(productId) ||
+      !Number.isSafeInteger(item.quantity) ||
+      item.quantity < 1 ||
+      item.quantity > MAX_ITEM_QUANTITY
+    ) {
+      throw new CheckoutAttemptError(
+        "INVALID_CART",
+      );
+    }
+
+    if (!isCurrency(item.product.currency)) {
+      throw new CheckoutAttemptError(
+        "INVALID_CURRENCY",
+      );
+    }
+
+    if (
+      !isMoney(item.product.price) ||
+      item.product.price <= 0 ||
+      !Number.isSafeInteger(item.product.stock) ||
+      item.product.stock < item.quantity
+    ) {
+      throw new CheckoutAttemptError(
+        "INVALID_CART",
+      );
+    }
+
+    productIds.add(productId);
+  }
+}
+
+// ============================================================
+// 7. SECURE BROWSER CRYPTOGRAPHY
+// ============================================================
+
+function getSecureCrypto(): Crypto {
+  const secureCrypto = globalThis.crypto;
+
+  if (
+    !secureCrypto ||
+    !secureCrypto.subtle ||
+    typeof secureCrypto.subtle.digest !== "function" ||
+    typeof secureCrypto.randomUUID !== "function"
+  ) {
+    throw new CheckoutAttemptError(
+      "CRYPTO_UNAVAILABLE",
+    );
+  }
+
+  return secureCrypto;
+}
+
+function createAttemptId(): string {
+  try {
+    return getSecureCrypto().randomUUID();
+  } catch {
+    throw new CheckoutAttemptError(
+      "CRYPTO_UNAVAILABLE",
+    );
+  }
+}
+
+// ============================================================
+// 8. REQUEST FINGERPRINT
 // ============================================================
 
 async function createRequestHash(
   order: CreateOrderInput,
 ): Promise<string> {
+  validateCheckoutRequest(order);
+
+  // Preserve the existing fingerprint structure.
+  //
+  // Version 1 remains compatible with existing
+  // valid home-delivery checkout attempts.
+  //
+  // Prices are intentionally excluded.
+  // The backend owns authoritative pricing.
+  //
+  // Product order is normalized so rearranging
+  // cart items does not create another attempt.
+
   const canonicalRequest = {
     version: 1,
 
@@ -146,15 +380,13 @@ async function createRequestHash(
 
     customerAddress: order.customerAddress.trim(),
 
-    postalCode: order.postalCode.replace(/\s/g, ""),
+    postalCode: order.postalCode.trim(),
 
     city: order.city.trim(),
 
-    shippingMethod: order.shippingMethod,
+    shippingMethod: "home",
 
-    pickupPointId: order.shippingMethod === "pickup"
-      ? order.pickupPointId ?? null
-      : null,
+    pickupPointId: null,
 
     items: order.items
       .map((item) => ({
@@ -173,18 +405,26 @@ async function createRequestHash(
     JSON.stringify(canonicalRequest),
   );
 
-  const digest = await crypto.subtle.digest(
-    "SHA-256",
-    encodedRequest,
-  );
+  try {
+    const secureCrypto = getSecureCrypto();
 
-  return Array.from(new Uint8Array(digest))
-    .map((byte) => byte.toString(16).padStart(2, "0"))
-    .join("");
+    const digest = await secureCrypto.subtle.digest(
+      "SHA-256",
+      encodedRequest,
+    );
+
+    return Array.from(new Uint8Array(digest))
+      .map((byte) => byte.toString(16).padStart(2, "0"))
+      .join("");
+  } catch {
+    throw new CheckoutAttemptError(
+      "CRYPTO_UNAVAILABLE",
+    );
+  }
 }
 
 // ============================================================
-// 5. READ EXISTING ATTEMPT
+// 9. READ EXISTING ATTEMPT
 // ============================================================
 
 export function getCheckoutAttempt(): CheckoutAttempt | null {
@@ -224,7 +464,7 @@ export function getCheckoutAttempt(): CheckoutAttempt | null {
 }
 
 // ============================================================
-// 6. PERSIST CHECKOUT ATTEMPT
+// 10. PERSIST CHECKOUT ATTEMPT
 // ============================================================
 
 function saveCheckoutAttempt(
@@ -249,7 +489,7 @@ function saveCheckoutAttempt(
 }
 
 // ============================================================
-// 7. CREATE OR RECOVER CHECKOUT ATTEMPT
+// 11. CREATE OR RECOVER CHECKOUT ATTEMPT
 // ============================================================
 
 export async function getOrCreateCheckoutAttempt(
@@ -263,6 +503,11 @@ export async function getOrCreateCheckoutAttempt(
     if (
       existingAttempt.requestHash !== requestHash
     ) {
+      // Never silently replace an existing attempt.
+      //
+      // The previous request may already have
+      // created an order or payment session.
+
       throw new CheckoutAttemptError(
         "ATTEMPT_CONFLICT",
       );
@@ -272,7 +517,7 @@ export async function getOrCreateCheckoutAttempt(
   }
 
   const newAttempt: CheckoutAttempt = {
-    attemptId: crypto.randomUUID(),
+    attemptId: createAttemptId(),
 
     requestHash,
 
@@ -285,7 +530,7 @@ export async function getOrCreateCheckoutAttempt(
 }
 
 // ============================================================
-// 8. ASSOCIATE ATTEMPT WITH CREATED ORDER
+// 12. ASSOCIATE ATTEMPT WITH CREATED ORDER
 // ============================================================
 
 export function bindCheckoutAttemptToOrder(
@@ -344,7 +589,7 @@ export function bindCheckoutAttemptToOrder(
 }
 
 // ============================================================
-// 9. APPLY SERVER-REGISTERED REPLACEMENT
+// 13. APPLY SERVER-REGISTERED REPLACEMENT
 // ============================================================
 
 export function replaceCheckoutAttempt(
@@ -371,7 +616,9 @@ export function replaceCheckoutAttempt(
 
   const replacementAttemptId = replacement.replacementAttemptId.toLowerCase();
 
-  if (originalAttemptId === replacementAttemptId) {
+  if (
+    originalAttemptId === replacementAttemptId
+  ) {
     throw new CheckoutAttemptError(
       "INVALID_REPLACEMENT",
     );
@@ -438,7 +685,20 @@ export function replaceCheckoutAttempt(
   }
 
   // ----------------------------------------------------------
-  // F. Construct replacement attempt
+  // F. Prevent reuse of the immediately previous attempt
+  // ----------------------------------------------------------
+
+  if (
+    existingAttempt.previousAttemptId?.toLowerCase() ===
+      replacementAttemptId
+  ) {
+    throw new CheckoutAttemptError(
+      "REPLACEMENT_CONFLICT",
+    );
+  }
+
+  // ----------------------------------------------------------
+  // G. Construct replacement attempt
   // ----------------------------------------------------------
 
   const nextAttempt: CheckoutAttempt = {
@@ -454,7 +714,7 @@ export function replaceCheckoutAttempt(
   };
 
   // ----------------------------------------------------------
-  // G. Persist replacement before creating another order
+  // H. Persist replacement before creating another order
   // ----------------------------------------------------------
 
   saveCheckoutAttempt(nextAttempt);
@@ -463,7 +723,7 @@ export function replaceCheckoutAttempt(
 }
 
 // ============================================================
-// 10. COMPLETE MATCHING CHECKOUT ATTEMPT
+// 14. COMPLETE MATCHING CHECKOUT ATTEMPT
 // ============================================================
 
 export function completeCheckoutAttempt(

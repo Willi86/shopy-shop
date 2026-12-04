@@ -1,4 +1,7 @@
 import { supabase } from "../lib/supabase";
+
+import { isCurrency, isMoney } from "../lib/commerce";
+
 import { ensureCartSession } from "./cartPersistenceService";
 
 import type { CartItem } from "../types/cart";
@@ -7,7 +10,22 @@ import type { CartItem } from "../types/cart";
 // 1. TYPES
 // ============================================================
 
-export type ShippingMethod = "pickup" | "home";
+// Preserve compatibility with existing checkout attempt services.
+// Only home delivery is currently accepted when creating orders.
+
+export type ShippingMethod = "home" | "pickup";
+
+export type PaymentStatus =
+  | "pending"
+  | "paid"
+  | "failed"
+  | "partially_refunded"
+  | "refunded";
+
+export type OrderStatus =
+  | "active"
+  | "completed"
+  | "cancelled";
 
 export type CreateOrderInput = {
   customerName: string;
@@ -23,14 +41,22 @@ export type CreateOrderInput = {
 export type CreateOrderResult = {
   orderId: string;
   checkoutToken: string;
-  paymentStatus: string;
-  orderStatus: string;
+  paymentStatus: PaymentStatus;
+  orderStatus: OrderStatus;
   recovered: boolean;
 };
 
 type CartAuthorization = {
   cartId: string;
   accessToken: string;
+};
+
+type NormalizedCustomerInformation = {
+  customerName: string;
+  customerEmail: string;
+  customerAddress: string;
+  postalCode: string;
+  city: string;
 };
 
 type OrderErrorCode =
@@ -50,7 +76,9 @@ type OrderErrorCode =
   | "CHECKOUT_AUTHORIZATION_CONFLICT"
   | "SHIPPING_UNAVAILABLE"
   | "INVALID_PICKUP_POINT"
-  | "INVALID_POSTAL_CODE";
+  | "INVALID_POSTAL_CODE"
+  | "INVALID_CURRENCY"
+  | "COMMERCE_UNAVAILABLE";
 
 // ============================================================
 // 2. CONFIGURATION
@@ -66,73 +94,84 @@ const UUID_PATTERN =
 
 const CHECKOUT_TOKEN_PATTERN = /^[a-f0-9]{64}$/;
 
+const SPANISH_POSTAL_CODE_PATTERN = /^(?:0[1-9]|[1-4]\d|5[0-2])\d{3}$/;
+
+const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+const EXCLUDED_DELIVERY_PROVINCES = new Set([
+  "07",
+  "35",
+  "38",
+  "51",
+  "52",
+]);
+
 const REQUEST_TIMEOUT_MS = 30_000;
 
 const MAX_REQUEST_ATTEMPTS = 3;
 
 const RETRY_DELAY_MS = 1500;
 
-const PAYMENT_STATUSES = new Set([
-  "pending",
-  "paid",
-  "failed",
-  "partially_refunded",
-  "refunded",
-]);
+const MAX_CART_ITEMS = 100;
 
-const ORDER_STATUSES = new Set([
-  "active",
-  "completed",
-  "cancelled",
-]);
+const MAX_ITEM_QUANTITY = 100;
 
 // ============================================================
 // 3. CUSTOMER-FRIENDLY ERROR MESSAGES
 // ============================================================
 
 const ERROR_MESSAGES: Record<OrderErrorCode, string> = {
-  INVALID_CART: "Kontrollera din varukorg innan du fortsätter.",
+  INVALID_CART: "Revisa los productos de tu carrito antes de continuar.",
 
-  INVALID_CHECKOUT: "Kontrollera dina uppgifter innan du fortsätter.",
+  INVALID_CHECKOUT: "Comprueba tus datos antes de continuar con el pedido.",
 
-  CART_AUTH_REQUIRED: "Ladda om sidan för att fortsätta med din beställning.",
+  CART_AUTH_REQUIRED: "Actualiza la página para continuar con tu pedido.",
 
-  CART_AUTH_INVALID: "Ladda om sidan för att fortsätta med din beställning.",
+  CART_AUTH_INVALID:
+    "Tu sesión ha caducado. Actualiza la página para continuar.",
 
   CART_AUTH_UNAVAILABLE:
-    "Vi kunde inte öppna din varukorg just nu. Försök igen om en liten stund.",
+    "No hemos podido acceder a tu carrito. Inténtalo de nuevo en unos instantes.",
 
   CART_CHANGED:
-    "Din varukorg har uppdaterats. Kontrollera dina produkter innan du fortsätter.",
+    "Tu carrito ha cambiado. Revisa los productos antes de continuar.",
 
   NETWORK_ERROR:
-    "Anslutningen avbröts tillfälligt. Försök igen om en liten stund.",
+    "Se ha interrumpido la conexión. Comprueba tu conexión e inténtalo de nuevo.",
 
   REQUEST_TIMEOUT:
-    "Det tar lite längre tid än vanligt. Försök igen om en liten stund.",
+    "Estamos tardando más de lo habitual. Inténtalo de nuevo en unos instantes.",
 
-  INVALID_RESPONSE: "Vi kunde inte fortsätta med din beställning just nu.",
+  INVALID_RESPONSE: "No hemos podido verificar tu pedido. Inténtalo de nuevo.",
 
   SERVER_UNAVAILABLE:
-    "Kassan är tillfälligt otillgänglig. Försök igen om en liten stund.",
+    "El servicio de compra no está disponible temporalmente. Inténtalo de nuevo en unos instantes.",
 
   ORDER_CREATION_FAILED:
-    "Vi kunde inte förbereda din beställning just nu. Försök igen om en liten stund.",
+    "No hemos podido preparar tu pedido. Inténtalo de nuevo.",
 
   CHECKOUT_ATTEMPT_CONFLICT:
-    "Dina beställningsuppgifter har ändrats. Kontakta oss om du behöver hjälp att fortsätta.",
+    "Los datos de tu pedido han cambiado. Si necesitas ayuda para continuar, contacta con nosotros.",
 
   CHECKOUT_ATTEMPT_EXPIRED:
-    "Din tidigare beställning behöver kontrolleras. Kontakta oss så hjälper vi dig vidare.",
+    "Necesitamos comprobar el estado de tu pedido anterior. Contacta con nosotros si no puedes continuar.",
 
   CHECKOUT_AUTHORIZATION_CONFLICT:
-    "Vi kunde inte öppna din tidigare beställning. Kontakta oss så hjälper vi dig.",
+    "No hemos podido acceder a tu pedido anterior. Contacta con nosotros para que podamos ayudarte.",
 
-  SHIPPING_UNAVAILABLE: "Leveransalternativen är tillfälligt otillgängliga.",
+  SHIPPING_UNAVAILABLE:
+    "El envío no está disponible para esta dirección en este momento.",
 
-  INVALID_PICKUP_POINT: "Välj ett tillgängligt utlämningsställe.",
+  INVALID_PICKUP_POINT: "Actualmente solo ofrecemos entrega a domicilio.",
 
-  INVALID_POSTAL_CODE: "Kontrollera ditt postnummer.",
+  INVALID_POSTAL_CODE:
+    "Introduce un código postal válido de España peninsular.",
+
+  INVALID_CURRENCY:
+    "No hemos podido verificar la moneda de tu pedido. Actualiza el carrito antes de continuar.",
+
+  COMMERCE_UNAVAILABLE:
+    "No hemos podido cargar las condiciones de compra. Inténtalo de nuevo en unos instantes.",
 };
 
 // ============================================================
@@ -161,7 +200,7 @@ export class OrderServiceError extends Error {
 }
 
 // ============================================================
-// 5. VALIDATION HELPERS
+// 5. GENERAL VALIDATION HELPERS
 // ============================================================
 
 function isRecord(
@@ -174,12 +213,175 @@ function isRecord(
   );
 }
 
+function isPaymentStatus(
+  value: unknown,
+): value is PaymentStatus {
+  return (
+    value === "pending" ||
+    value === "paid" ||
+    value === "failed" ||
+    value === "partially_refunded" ||
+    value === "refunded"
+  );
+}
+
+function isOrderStatus(
+  value: unknown,
+): value is OrderStatus {
+  return (
+    value === "active" ||
+    value === "completed" ||
+    value === "cancelled"
+  );
+}
+
+function isTransientStatus(
+  statusCode: number,
+): boolean {
+  return (
+    statusCode === 408 ||
+    statusCode === 429 ||
+    statusCode >= 500
+  );
+}
+
+function containsControlCharacters(
+  value: string,
+): boolean {
+  for (let index = 0; index < value.length; index++) {
+    const characterCode = value.charCodeAt(index);
+
+    if (
+      characterCode <= 31 ||
+      characterCode === 127
+    ) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+function isValidText(
+  value: string,
+  maximumLength: number,
+): boolean {
+  return (
+    value.length > 0 &&
+    value.length <= maximumLength &&
+    !containsControlCharacters(value)
+  );
+}
+
+// ============================================================
+// 6. SPANISH DELIVERY VALIDATION
+// ============================================================
+
+function normalizePostalCode(
+  postalCode: string,
+): string {
+  return postalCode.trim();
+}
+
+function validatePostalCode(
+  postalCode: string,
+): void {
+  if (
+    !SPANISH_POSTAL_CODE_PATTERN.test(postalCode)
+  ) {
+    throw new OrderServiceError(
+      "INVALID_POSTAL_CODE",
+      400,
+    );
+  }
+
+  const province = postalCode.slice(0, 2);
+
+  if (
+    EXCLUDED_DELIVERY_PROVINCES.has(province)
+  ) {
+    throw new OrderServiceError(
+      "SHIPPING_UNAVAILABLE",
+      400,
+    );
+  }
+}
+
+function validateShippingMethod(
+  order: CreateOrderInput,
+): void {
+  if (order.shippingMethod !== "home") {
+    throw new OrderServiceError(
+      "SHIPPING_UNAVAILABLE",
+      400,
+    );
+  }
+
+  // A home delivery order must never contain
+  // a pickup point identifier.
+
+  if (order.pickupPointId !== undefined) {
+    throw new OrderServiceError(
+      "INVALID_PICKUP_POINT",
+      400,
+    );
+  }
+}
+
+// ============================================================
+// 7. CUSTOMER INFORMATION VALIDATION
+// ============================================================
+
+function normalizeCustomerInformation(
+  order: CreateOrderInput,
+): NormalizedCustomerInformation {
+  const customerName = order.customerName.trim();
+
+  const customerEmail = order.customerEmail.trim();
+
+  const customerAddress = order.customerAddress.trim();
+
+  const postalCode = normalizePostalCode(
+    order.postalCode,
+  );
+
+  const city = order.city.trim();
+
+  if (
+    !isValidText(customerName, 200) ||
+    !isValidText(customerEmail, 254) ||
+    !EMAIL_PATTERN.test(customerEmail) ||
+    !isValidText(customerAddress, 500) ||
+    !isValidText(city, 150)
+  ) {
+    throw new OrderServiceError(
+      "INVALID_CHECKOUT",
+      400,
+    );
+  }
+
+  validatePostalCode(postalCode);
+
+  return {
+    customerName,
+    customerEmail,
+    customerAddress,
+    postalCode,
+    city,
+  };
+}
+
+// ============================================================
+// 8. CART ITEM VALIDATION
+// ============================================================
+
 function validateOrderItems(
   items: CartItem[],
 ): void {
   if (
+    !Array.isArray(items) ||
     items.length === 0 ||
-    items.length > 100
+    items.length > MAX_CART_ITEMS
   ) {
     throw new OrderServiceError(
       "INVALID_CART",
@@ -192,11 +394,15 @@ function validateOrderItems(
   for (const item of items) {
     const productId = item.product.id.toLowerCase();
 
+    // --------------------------------------------------------
+    // A. Product identity and quantity
+    // --------------------------------------------------------
+
     if (
       !UUID_PATTERN.test(productId) ||
-      !Number.isInteger(item.quantity) ||
+      !Number.isSafeInteger(item.quantity) ||
       item.quantity < 1 ||
-      item.quantity > 100 ||
+      item.quantity > MAX_ITEM_QUANTITY ||
       productIds.has(productId)
     ) {
       throw new OrderServiceError(
@@ -205,12 +411,52 @@ function validateOrderItems(
       );
     }
 
+    // --------------------------------------------------------
+    // B. Store currency
+    // --------------------------------------------------------
+
+    if (!isCurrency(item.product.currency)) {
+      throw new OrderServiceError(
+        "INVALID_CURRENCY",
+        400,
+      );
+    }
+
+    // --------------------------------------------------------
+    // C. Product price
+    // --------------------------------------------------------
+
+    if (
+      !isMoney(item.product.price) ||
+      item.product.price <= 0
+    ) {
+      throw new OrderServiceError(
+        "INVALID_CART",
+        400,
+      );
+    }
+
+    // --------------------------------------------------------
+    // D. Available stock
+    // --------------------------------------------------------
+
+    if (
+      !Number.isSafeInteger(item.product.stock) ||
+      item.product.stock < 0 ||
+      item.quantity > item.product.stock
+    ) {
+      throw new OrderServiceError(
+        "CART_CHANGED",
+        409,
+      );
+    }
+
     productIds.add(productId);
   }
 }
 
 // ============================================================
-// 6. RETRY DELAY
+// 9. RETRY DELAY
 // ============================================================
 
 function wait(duration: number): Promise<void> {
@@ -220,7 +466,7 @@ function wait(duration: number): Promise<void> {
 }
 
 // ============================================================
-// 7. CART AUTHORIZATION
+// 10. CART AUTHORIZATION
 // ============================================================
 
 async function getCartAuthorization(): Promise<CartAuthorization> {
@@ -250,7 +496,7 @@ async function getCartAuthorization(): Promise<CartAuthorization> {
 
     if (
       typeof accessToken !== "string" ||
-      accessToken.length === 0
+      accessToken.trim().length === 0
     ) {
       throw new OrderServiceError(
         "CART_AUTH_REQUIRED",
@@ -259,7 +505,7 @@ async function getCartAuthorization(): Promise<CartAuthorization> {
     }
 
     return {
-      cartId,
+      cartId: cartId.toLowerCase(),
       accessToken,
     };
   } catch (error) {
@@ -276,7 +522,7 @@ async function getCartAuthorization(): Promise<CartAuthorization> {
 }
 
 // ============================================================
-// 8. MAP SERVER ERRORS
+// 11. MAP SERVER ERRORS
 // ============================================================
 
 function createResponseError(
@@ -343,7 +589,7 @@ function createResponseError(
       return new OrderServiceError(
         "SHIPPING_UNAVAILABLE",
         statusCode,
-        true,
+        isTransientStatus(statusCode),
       );
 
     case "PICKUP_POINT_REQUIRED":
@@ -358,13 +604,22 @@ function createResponseError(
         "INVALID_POSTAL_CODE",
         statusCode,
       );
+
+    case "INVALID_CURRENCY":
+      return new OrderServiceError(
+        "INVALID_CURRENCY",
+        statusCode,
+      );
+
+    case "COMMERCE_UNAVAILABLE":
+      return new OrderServiceError(
+        "COMMERCE_UNAVAILABLE",
+        statusCode,
+        isTransientStatus(statusCode),
+      );
   }
 
-  if (
-    statusCode === 408 ||
-    statusCode === 429 ||
-    statusCode >= 500
-  ) {
+  if (isTransientStatus(statusCode)) {
     return new OrderServiceError(
       "SERVER_UNAVAILABLE",
       statusCode,
@@ -386,20 +641,18 @@ function createResponseError(
 }
 
 // ============================================================
-// 9. VALIDATE SERVER RESPONSE
+// 12. VALIDATE SERVER RESPONSE
 // ============================================================
 
 async function parseOrderResponse(
   response: Response,
 ): Promise<CreateOrderResult> {
-  const contentType = response.headers.get("content-type") ?? "";
+  const contentType = (
+    response.headers.get("content-type") ?? ""
+  ).toLowerCase();
 
   if (!contentType.includes("application/json")) {
-    if (
-      response.status === 408 ||
-      response.status === 429 ||
-      response.status >= 500
-    ) {
+    if (isTransientStatus(response.status)) {
       throw new OrderServiceError(
         "SERVER_UNAVAILABLE",
         response.status,
@@ -418,11 +671,26 @@ async function parseOrderResponse(
 
   try {
     result = await response.json();
-  } catch {
+  } catch (error) {
+    if (
+      error instanceof DOMException &&
+      (
+        error.name === "TimeoutError" ||
+        error.name === "AbortError"
+      )
+    ) {
+      throw new OrderServiceError(
+        "REQUEST_TIMEOUT",
+        408,
+        true,
+      );
+    }
+
     throw new OrderServiceError(
       "INVALID_RESPONSE",
       response.status,
-      response.ok || response.status >= 500,
+      response.ok ||
+        isTransientStatus(response.status),
     );
   }
 
@@ -430,7 +698,8 @@ async function parseOrderResponse(
     throw new OrderServiceError(
       "INVALID_RESPONSE",
       response.status,
-      response.ok,
+      response.ok ||
+        isTransientStatus(response.status),
     );
   }
 
@@ -454,10 +723,8 @@ async function parseOrderResponse(
     !UUID_PATTERN.test(orderId) ||
     typeof checkoutToken !== "string" ||
     !CHECKOUT_TOKEN_PATTERN.test(checkoutToken) ||
-    typeof paymentStatus !== "string" ||
-    !PAYMENT_STATUSES.has(paymentStatus) ||
-    typeof orderStatus !== "string" ||
-    !ORDER_STATUSES.has(orderStatus) ||
+    !isPaymentStatus(paymentStatus) ||
+    !isOrderStatus(orderStatus) ||
     typeof recovered !== "boolean"
   ) {
     throw new OrderServiceError(
@@ -468,7 +735,7 @@ async function parseOrderResponse(
   }
 
   return {
-    orderId,
+    orderId: orderId.toLowerCase(),
     checkoutToken,
     paymentStatus,
     orderStatus,
@@ -477,7 +744,7 @@ async function parseOrderResponse(
 }
 
 // ============================================================
-// 10. NORMALIZE REQUEST ERRORS
+// 13. NORMALIZE REQUEST ERRORS
 // ============================================================
 
 function normalizeRequestError(
@@ -489,7 +756,10 @@ function normalizeRequestError(
 
   if (
     error instanceof DOMException &&
-    error.name === "TimeoutError"
+    (
+      error.name === "TimeoutError" ||
+      error.name === "AbortError"
+    )
   ) {
     return new OrderServiceError(
       "REQUEST_TIMEOUT",
@@ -512,14 +782,22 @@ function normalizeRequestError(
 }
 
 // ============================================================
-// 11. CREATE OR RECOVER CHECKOUT ORDER
+// 14. CREATE OR RECOVER CHECKOUT ORDER
 // ============================================================
 
 export async function createOrder(
   order: CreateOrderInput,
   attemptId: string,
 ): Promise<CreateOrderResult> {
+  // ==========================================================
+  // 14.1. VALIDATE CHECKOUT INPUT
+  // ==========================================================
+
   validateOrderItems(order.items);
+
+  validateShippingMethod(order);
+
+  const customer = normalizeCustomerInformation(order);
 
   if (
     typeof attemptId !== "string" ||
@@ -531,36 +809,46 @@ export async function createOrder(
     );
   }
 
+  // ==========================================================
+  // 14.2. AUTHORIZE PERSISTENT CART
+  // ==========================================================
+
   const { cartId, accessToken } = await getCartAuthorization();
+
+  // ==========================================================
+  // 14.3. BUILD IMMUTABLE CHECKOUT REQUEST
+  // ==========================================================
 
   // Build the request exactly once.
   //
-  // Every automatic retry uses the same attempt ID,
-  // cart identity and checkout information.
+  // Every automatic retry uses the same:
+  //
+  // - Checkout attempt ID
+  // - Cart identity
+  // - Customer information
+  // - Delivery method
+  // - Product identifiers
+  // - Product quantities
+  //
+  // Prices, shipping charges, discounts and order totals
+  // must be calculated by the authoritative backend.
 
   const requestBody = JSON.stringify({
     attemptId: attemptId.toLowerCase(),
 
-    cartId: cartId.toLowerCase(),
+    cartId,
 
-    customerName: order.customerName.trim(),
+    customerName: customer.customerName,
 
-    customerEmail: order.customerEmail.trim(),
+    customerEmail: customer.customerEmail,
 
-    customerAddress: order.customerAddress.trim(),
+    customerAddress: customer.customerAddress,
 
-    postalCode: order.postalCode.replace(
-      /\s/g,
-      "",
-    ),
+    postalCode: customer.postalCode,
 
-    city: order.city.trim(),
+    city: customer.city,
 
-    shippingMethod: order.shippingMethod,
-
-    pickupPointId: order.shippingMethod === "pickup"
-      ? order.pickupPointId
-      : undefined,
+    shippingMethod: "home",
 
     items: order.items
       .map((item) => ({
@@ -576,7 +864,7 @@ export async function createOrder(
   });
 
   // ==========================================================
-  // 12. BOUNDED AUTOMATIC RECOVERY
+  // 15. BOUNDED AUTOMATIC RECOVERY
   // ==========================================================
 
   for (
@@ -623,8 +911,13 @@ export async function createOrder(
         throw requestError;
       }
 
-      // Retry the same checkout attempt.
-      // Never generate a new attempt ID here.
+      // Never generate a new checkout attempt here.
+      //
+      // The original request may already have created
+      // an order before the connection was interrupted.
+      //
+      // Retrying the same attempt allows the backend
+      // to recover that order safely.
 
       const retryDelay = RETRY_DELAY_MS * 2 ** attempt;
 

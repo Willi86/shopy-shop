@@ -1,3 +1,6 @@
+import { isMoney, isStripeCurrency } from "../lib/commerce";
+
+import type { StripeCurrency } from "../lib/commerce";
 import type { CreateOrderResult } from "./orderService";
 
 // ============================================================
@@ -5,12 +8,15 @@ import type { CreateOrderResult } from "./orderService";
 // ============================================================
 
 const API_URL = (
-  import.meta.env.VITE_API_URL || "http://localhost:3001"
+  import.meta.env.VITE_API_URL ||
+  "http://localhost:3001"
 ).replace(/\/+$/, "");
 
 const STORAGE_PREFIX = "sururhome:checkout:v1:";
 
 const AUTHORIZATION_LIFETIME_MS = 24 * 60 * 60 * 1000;
+
+const REQUEST_TIMEOUT_MS = 30_000;
 
 const TOKEN_PATTERN = /^[a-f0-9]{64}$/;
 
@@ -51,7 +57,7 @@ export type StripePaymentStatus =
 export type StripeCheckoutStatusResponse = {
   orderId: string;
   amount: number;
-  currency: "sek";
+  currency: StripeCurrency;
   status: StripePaymentStatus;
   paidAt: string | null;
 };
@@ -59,10 +65,14 @@ export type StripeCheckoutStatusResponse = {
 export class StripeCheckoutError extends Error {
   readonly statusCode: number;
 
-  constructor(message: string, statusCode: number) {
+  constructor(
+    message: string,
+    statusCode: number,
+  ) {
     super(message);
 
     this.name = "StripeCheckoutError";
+
     this.statusCode = statusCode;
   }
 }
@@ -152,13 +162,47 @@ function isCheckoutAuthorization(
     isValidCheckoutToken(value.checkoutToken) &&
     isValidSessionId(value.sessionId) &&
     typeof value.storedAt === "number" &&
-    Number.isFinite(value.storedAt) &&
+    Number.isSafeInteger(value.storedAt) &&
     value.storedAt > 0
   );
 }
 
 // ============================================================
-// 4. SHARED API REQUEST
+// 4. CUSTOMER-FRIENDLY API ERRORS
+// ============================================================
+
+function getApiErrorMessage(
+  statusCode: number,
+  fallbackError: string,
+): string {
+  switch (statusCode) {
+    case 401:
+    case 403:
+      return "No hemos podido verificar tu sesión de compra. Vuelve a tu pedido para continuar.";
+
+    case 404:
+      return "No hemos podido encontrar tu sesión de pago.";
+
+    case 409:
+      return "El estado de tu pedido ha cambiado. Comprueba tu pedido antes de continuar.";
+
+    case 408:
+      return "Estamos tardando más de lo habitual. Inténtalo de nuevo en unos instantes.";
+
+    case 429:
+      return "Espera unos instantes antes de volver a intentarlo.";
+
+    default:
+      if (statusCode >= 500) {
+        return "El servicio de pago no está disponible temporalmente. Inténtalo de nuevo en unos instantes.";
+      }
+
+      return fallbackError;
+  }
+}
+
+// ============================================================
+// 5. SHARED API REQUEST
 // ============================================================
 
 async function postJson(
@@ -167,48 +211,111 @@ async function postJson(
   fallbackError: string,
   signal?: AbortSignal,
 ): Promise<Record<string, unknown>> {
-  const response = await fetch(`${API_URL}${path}`, {
-    method: "POST",
+  signal?.throwIfAborted();
 
-    credentials: "include",
+  const timeoutSignal = AbortSignal.timeout(
+    REQUEST_TIMEOUT_MS,
+  );
 
-    cache: "no-store",
+  const requestSignal = signal
+    ? AbortSignal.any([
+      signal,
+      timeoutSignal,
+    ])
+    : timeoutSignal;
 
-    headers: {
-      "Content-Type": "application/json",
-      Accept: "application/json",
-    },
+  let response: Response;
 
-    body: JSON.stringify(body),
+  try {
+    response = await fetch(
+      `${API_URL}${path}`,
+      {
+        method: "POST",
 
-    signal,
-  });
+        credentials: "include",
 
-  const contentType =
-    response.headers.get("content-type") ?? "";
+        cache: "no-store",
+
+        headers: {
+          "Content-Type": "application/json",
+
+          Accept: "application/json",
+        },
+
+        body: JSON.stringify(body),
+
+        signal: requestSignal,
+      },
+    );
+  } catch {
+    signal?.throwIfAborted();
+
+    if (timeoutSignal.aborted) {
+      throw new StripeCheckoutError(
+        "Estamos tardando más de lo habitual en conectar con el servicio de pago.",
+        408,
+      );
+    }
+
+    throw new StripeCheckoutError(
+      "No hemos podido conectar con el servicio de pago. Comprueba tu conexión e inténtalo de nuevo.",
+      0,
+    );
+  }
+
+  const contentType = (
+    response.headers.get("content-type") ?? ""
+  ).toLowerCase();
 
   if (!contentType.includes("application/json")) {
     throw new StripeCheckoutError(
-      "Servern skickade ett oväntat svar. Kontrollera API-servern.",
-      response.status,
+      getApiErrorMessage(
+        response.status,
+        "No hemos podido verificar la respuesta del servicio de pago.",
+      ),
+      response.ok ? 502 : response.status,
     );
   }
 
-  const result: unknown = await response.json();
+  let result: unknown;
 
-  if (!isRecord(result)) {
+  try {
+    result = await response.json();
+  } catch {
+    signal?.throwIfAborted();
+
+    if (timeoutSignal.aborted) {
+      throw new StripeCheckoutError(
+        "Estamos tardando más de lo habitual en verificar tu pago.",
+        408,
+      );
+    }
+
     throw new StripeCheckoutError(
-      "Servern returnerade ett ogiltigt betalningssvar.",
-      response.status,
+      getApiErrorMessage(
+        response.status,
+        "No hemos podido verificar la respuesta del servicio de pago.",
+      ),
+      response.ok ? 502 : response.status,
     );
   }
+
+  signal?.throwIfAborted();
 
   if (!response.ok) {
     throw new StripeCheckoutError(
-      typeof result.error === "string" && result.error
-        ? result.error
-        : fallbackError,
+      getApiErrorMessage(
+        response.status,
+        fallbackError,
+      ),
       response.status,
+    );
+  }
+
+  if (!isRecord(result)) {
+    throw new StripeCheckoutError(
+      "No hemos podido verificar la información de tu pago.",
+      502,
     );
   }
 
@@ -216,10 +323,12 @@ async function postJson(
 }
 
 // ============================================================
-// 5. TEMPORARY CHECKOUT AUTHORIZATION STORAGE
+// 6. TEMPORARY CHECKOUT AUTHORIZATION STORAGE
 // ============================================================
 
-function getStorageKey(sessionId: string): string {
+function getStorageKey(
+  sessionId: string,
+): string {
   return `${STORAGE_PREFIX}${sessionId}`;
 }
 
@@ -244,7 +353,10 @@ function removeExpiredAuthorizations(): void {
   ) {
     const key = storage.key(index);
 
-    if (!key || !key.startsWith(STORAGE_PREFIX)) {
+    if (
+      !key ||
+      !key.startsWith(STORAGE_PREFIX)
+    ) {
       continue;
     }
 
@@ -252,6 +364,7 @@ function removeExpiredAuthorizations(): void {
 
     if (!raw) {
       storage.removeItem(key);
+
       continue;
     }
 
@@ -272,7 +385,7 @@ function removeExpiredAuthorizations(): void {
 }
 
 // ============================================================
-// 6. SAVE CHECKOUT AUTHORIZATION
+// 7. SAVE CHECKOUT AUTHORIZATION
 // ============================================================
 
 export function saveCheckoutAuthorization({
@@ -284,14 +397,18 @@ export function saveCheckoutAuthorization({
 }): void {
   const authorization: CheckoutAuthorization = {
     orderId,
+
     checkoutToken,
+
     sessionId,
+
     storedAt: Date.now(),
   };
 
   if (!isCheckoutAuthorization(authorization)) {
-    throw new Error(
-      "Ogiltig betalningsinformation.",
+    throw new StripeCheckoutError(
+      "No hemos podido verificar la información de tu pago.",
+      400,
     );
   }
 
@@ -303,15 +420,15 @@ export function saveCheckoutAuthorization({
       JSON.stringify(authorization),
     );
   } catch {
-    throw new Error(
-      "Kunde inte spara betalningsinformationen. " +
-        "Kontrollera att webbläsaren tillåter sessionslagring.",
+    throw new StripeCheckoutError(
+      "No hemos podido guardar tu sesión de pago. Comprueba que tu navegador permite el almacenamiento de sesiones.",
+      0,
     );
   }
 }
 
 // ============================================================
-// 7. READ CHECKOUT AUTHORIZATION
+// 8. READ CHECKOUT AUTHORIZATION
 // ============================================================
 
 export function getCheckoutAuthorization(
@@ -351,7 +468,7 @@ export function getCheckoutAuthorization(
 }
 
 // ============================================================
-// 8. CLEAR CHECKOUT AUTHORIZATION
+// 9. CLEAR CHECKOUT AUTHORIZATION
 // ============================================================
 
 export function clearCheckoutAuthorization(
@@ -372,7 +489,7 @@ export function clearCheckoutAuthorization(
 }
 
 // ============================================================
-// 9. CREATE STRIPE CHECKOUT SESSION
+// 10. CREATE STRIPE CHECKOUT SESSION
 // ============================================================
 
 export async function createStripeCheckout({
@@ -383,18 +500,20 @@ export async function createStripeCheckout({
     !isValidOrderId(orderId) ||
     !isValidCheckoutToken(checkoutToken)
   ) {
-    throw new Error(
-      "Ogiltig betalningsinformation.",
+    throw new StripeCheckoutError(
+      "No hemos podido verificar la información de tu pedido.",
+      400,
     );
   }
 
   const result = await postJson(
     "/api/stripe/checkout",
     {
-      orderId,
+      orderId: orderId.toLowerCase(),
+
       checkoutToken,
     },
-    "Kunde inte starta Stripe-betalningen.",
+    "No hemos podido iniciar el pago. Inténtalo de nuevo.",
   );
 
   const { sessionId, url } = result;
@@ -403,8 +522,9 @@ export async function createStripeCheckout({
     !isValidSessionId(sessionId) ||
     typeof url !== "string"
   ) {
-    throw new Error(
-      "Stripe Checkout-svaret saknar sessionsinformation.",
+    throw new StripeCheckoutError(
+      "No hemos podido verificar tu sesión de pago.",
+      502,
     );
   }
 
@@ -413,10 +533,16 @@ export async function createStripeCheckout({
   try {
     checkoutUrl = new URL(url);
   } catch {
-    throw new Error(
-      "Servern returnerade en ogiltig Stripe Checkout-adress.",
+    throw new StripeCheckoutError(
+      "No hemos podido verificar la dirección segura de pago.",
+      502,
     );
   }
+
+  // Only allow the official Stripe Checkout host.
+  //
+  // Never redirect customers to an arbitrary URL
+  // returned by an unexpected API response.
 
   if (
     checkoutUrl.protocol !== "https:" ||
@@ -425,38 +551,41 @@ export async function createStripeCheckout({
     checkoutUrl.password ||
     checkoutUrl.port
   ) {
-    throw new Error(
-      "Servern returnerade en ogiltig Stripe Checkout-adress.",
+    throw new StripeCheckoutError(
+      "No hemos podido verificar la dirección segura de pago.",
+      502,
     );
   }
 
   return {
     sessionId,
+
     url: checkoutUrl.href,
   };
 }
 
 // ============================================================
-// 10. SECURE STRIPE PAYMENT STATUS
+// 11. SECURE STRIPE PAYMENT STATUS
 // ============================================================
 
 export async function getStripeCheckoutStatus(
   sessionId: string,
   signal?: AbortSignal,
 ): Promise<StripeCheckoutStatusResponse> {
+  signal?.throwIfAborted();
+
   if (!isValidSessionId(sessionId)) {
     throw new StripeCheckoutError(
-      "Ogiltig betalningssession.",
+      "La sesión de pago no es válida.",
       400,
     );
   }
 
-  const authorization =
-    getCheckoutAuthorization(sessionId);
+  const authorization = getCheckoutAuthorization(sessionId);
 
   if (!authorization) {
     throw new StripeCheckoutError(
-      "Betalningsinformationen saknas eller har gått ut.",
+      "Tu sesión de pago ha caducado o no está disponible.",
       403,
     );
   }
@@ -464,11 +593,13 @@ export async function getStripeCheckoutStatus(
   const result = await postJson(
     "/api/stripe/checkout/status",
     {
-      orderId: authorization.orderId,
+      orderId: authorization.orderId.toLowerCase(),
+
       checkoutToken: authorization.checkoutToken,
+
       sessionId: authorization.sessionId,
     },
-    "Kunde inte verifiera betalningen.",
+    "No hemos podido verificar el estado de tu pago.",
     signal,
   );
 
@@ -480,28 +611,67 @@ export async function getStripeCheckoutStatus(
     paidAt,
   } = result;
 
+  // ----------------------------------------------------------
+  // A. Verify order identity
+  // ----------------------------------------------------------
+
   if (
     !isValidOrderId(orderId) ||
-    orderId !== authorization.orderId ||
-    typeof amount !== "number" ||
-    !Number.isFinite(amount) ||
-    amount < 1 ||
-    currency !== "sek" ||
-    !isPaymentStatus(status) ||
-    !isValidPaidAt(paidAt) ||
-    (status === "paid" && paidAt === null)
+    orderId.toLowerCase() !==
+      authorization.orderId.toLowerCase()
   ) {
     throw new StripeCheckoutError(
-      "Servern returnerade en ogiltig betalningsstatus.",
+      "No hemos podido verificar la referencia de tu pedido.",
       502,
     );
   }
 
+  // ----------------------------------------------------------
+  // B. Verify authoritative monetary information
+  // ----------------------------------------------------------
+
+  if (
+    !isMoney(amount) ||
+    amount <= 0 ||
+    !isStripeCurrency(currency)
+  ) {
+    throw new StripeCheckoutError(
+      "No hemos podido verificar el importe de tu pedido.",
+      502,
+    );
+  }
+
+  // ----------------------------------------------------------
+  // C. Verify payment status
+  // ----------------------------------------------------------
+
+  if (
+    !isPaymentStatus(status) ||
+    !isValidPaidAt(paidAt) ||
+    (
+      status === "paid" &&
+      paidAt === null
+    )
+  ) {
+    throw new StripeCheckoutError(
+      "No hemos podido verificar el estado de tu pago.",
+      502,
+    );
+  }
+
+  // ----------------------------------------------------------
+  // D. Return validated payment status
+  // ----------------------------------------------------------
+
   return {
-    orderId,
+    orderId: orderId.toLowerCase(),
+
     amount,
+
     currency,
+
     status,
+
     paidAt,
   };
 }
