@@ -58,6 +58,26 @@ export type CheckoutAttemptReplacement = {
   replacementAttemptId: string;
 };
 
+export type CheckoutAttemptRetirement = {
+  originalAttemptId: string;
+
+  replacementAttemptId: string;
+};
+
+export type CheckoutAttemptPreparation = {
+  status: "ready" | "recovery_required";
+
+  attempt: CheckoutAttempt;
+};
+
+export type CheckoutAttemptTransition =
+  | (CheckoutAttemptReplacement & {
+    status: "recovered";
+  })
+  | (CheckoutAttemptRetirement & {
+    status: "retired";
+  });
+
 type CheckoutAttemptErrorCode =
   | "STORAGE_UNAVAILABLE"
   | "INVALID_STORED_ATTEMPT"
@@ -80,42 +100,35 @@ const ERROR_MESSAGES: Record<
   CheckoutAttemptErrorCode,
   string
 > = {
-  STORAGE_UNAVAILABLE:
-    "No hemos podido guardar tu sesión de compra. Comprueba la configuración de tu navegador e inténtalo de nuevo.",
+  STORAGE_UNAVAILABLE: "No hemos podido guardar tu sesión de compra.",
 
-  INVALID_STORED_ATTEMPT:
-    "No hemos podido verificar tu sesión de compra anterior. Contacta con nosotros si necesitas ayuda.",
+  INVALID_STORED_ATTEMPT: "No hemos podido verificar tu compra anterior.",
 
-  ATTEMPT_CONFLICT:
-    "Los datos de tu pedido han cambiado. Necesitamos comprobar tu pedido anterior antes de continuar.",
+  ATTEMPT_CONFLICT: "Necesitamos actualizar tu sesión de compra.",
 
-  ORDER_CONFLICT:
-    "No hemos podido verificar la referencia de tu pedido. Contacta con nosotros para que podamos ayudarte.",
+  ORDER_CONFLICT: "No hemos podido verificar tu pedido.",
 
-  INVALID_REPLACEMENT:
-    "No hemos podido recuperar tu pedido anterior de forma segura.",
+  INVALID_REPLACEMENT: "No hemos podido recuperar tu compra.",
 
   REPLACEMENT_CONFLICT:
-    "No hemos podido verificar la recuperación de tu pedido. Contacta con nosotros si necesitas ayuda.",
+    "No hemos podido verificar la recuperación de tu pedido.",
 
-  INVALID_CHECKOUT: "Comprueba tus datos antes de continuar con el pedido.",
+  INVALID_CHECKOUT: "Comprueba tus datos antes de continuar.",
 
-  INVALID_CART: "Revisa los productos de tu carrito antes de continuar.",
+  INVALID_CART: "Revisa los productos de tu carrito.",
 
-  INVALID_CURRENCY:
-    "No hemos podido verificar la moneda de tu pedido. Actualiza tu carrito.",
+  INVALID_CURRENCY: "Actualiza tu carrito para continuar.",
 
   INVALID_POSTAL_CODE: "Introduce un código postal español válido.",
 
   SHIPPING_UNAVAILABLE:
-    "Actualmente solo realizamos envíos a domicilio en España peninsular.",
+    "Solo realizamos envíos a domicilio en España peninsular.",
 
-  CRYPTO_UNAVAILABLE:
-    "No hemos podido iniciar una sesión de compra segura. Utiliza un navegador actualizado y una conexión segura.",
+  CRYPTO_UNAVAILABLE: "Utiliza un navegador actualizado y una conexión segura.",
 };
 
 // ============================================================
-// 4. STRUCTURED CHECKOUT ATTEMPT ERROR
+// 4. STRUCTURED ERROR
 // ============================================================
 
 export class CheckoutAttemptError extends Error {
@@ -173,20 +186,24 @@ function isCheckoutAttempt(
     return false;
   }
 
-  const hasPreviousAttempt = "previousAttemptId" in value;
+  // A retired attempt has a previous attempt ID
+  // but does not have a previous order ID.
 
-  const hasPreviousOrder = "previousOrderId" in value;
-
-  if (hasPreviousAttempt !== hasPreviousOrder) {
-    return false;
-  }
-
-  if (hasPreviousAttempt && hasPreviousOrder) {
+  if ("previousAttemptId" in value) {
     if (
       !isUuid(value.previousAttemptId) ||
-      !isUuid(value.previousOrderId) ||
       value.previousAttemptId.toLowerCase() ===
         value.attemptId.toLowerCase()
+    ) {
+      return false;
+    }
+  }
+
+  if ("previousOrderId" in value) {
+    if (
+      !("previousAttemptId" in value) ||
+      !isUuid(value.previousAttemptId) ||
+      !isUuid(value.previousOrderId)
     ) {
       return false;
     }
@@ -360,16 +377,12 @@ async function createRequestHash(
 ): Promise<string> {
   validateCheckoutRequest(order);
 
-  // Preserve the existing fingerprint structure.
+  // Preserve the existing version 1 fingerprint.
   //
-  // Version 1 remains compatible with existing
-  // valid home-delivery checkout attempts.
+  // Prices remain excluded because the backend
+  // owns authoritative pricing.
   //
-  // Prices are intentionally excluded.
-  // The backend owns authoritative pricing.
-  //
-  // Product order is normalized so rearranging
-  // cart items does not create another attempt.
+  // Product order remains normalized.
 
   const canonicalRequest = {
     version: 1,
@@ -431,9 +444,7 @@ export function getCheckoutAttempt(): CheckoutAttempt | null {
   let storedValue: string | null;
 
   try {
-    storedValue = sessionStorage.getItem(
-      STORAGE_KEY,
-    );
+    storedValue = sessionStorage.getItem(STORAGE_KEY);
   } catch {
     throw new CheckoutAttemptError(
       "STORAGE_UNAVAILABLE",
@@ -489,31 +500,32 @@ function saveCheckoutAttempt(
 }
 
 // ============================================================
-// 11. CREATE OR RECOVER CHECKOUT ATTEMPT
+// 11. PREPARE CHECKOUT ATTEMPT
+// ============================================================
+//
+// Changed checkout details are now a normal
+// recovery state instead of a terminal error.
+//
+// The existing attempt remains untouched until
+// the backend confirms a safe replacement.
+//
 // ============================================================
 
-export async function getOrCreateCheckoutAttempt(
+export async function prepareCheckoutAttempt(
   order: CreateOrderInput,
-): Promise<CheckoutAttempt> {
+): Promise<CheckoutAttemptPreparation> {
   const requestHash = await createRequestHash(order);
 
   const existingAttempt = getCheckoutAttempt();
 
   if (existingAttempt) {
-    if (
-      existingAttempt.requestHash !== requestHash
-    ) {
-      // Never silently replace an existing attempt.
-      //
-      // The previous request may already have
-      // created an order or payment session.
+    return {
+      status: existingAttempt.requestHash === requestHash
+        ? "ready"
+        : "recovery_required",
 
-      throw new CheckoutAttemptError(
-        "ATTEMPT_CONFLICT",
-      );
-    }
-
-    return existingAttempt;
+      attempt: existingAttempt,
+    };
   }
 
   const newAttempt: CheckoutAttempt = {
@@ -526,11 +538,40 @@ export async function getOrCreateCheckoutAttempt(
 
   saveCheckoutAttempt(newAttempt);
 
-  return newAttempt;
+  return {
+    status: "ready",
+
+    attempt: newAttempt,
+  };
 }
 
 // ============================================================
-// 12. ASSOCIATE ATTEMPT WITH CREATED ORDER
+// 12. LEGACY COMPATIBILITY
+// ============================================================
+//
+// Existing consumers remain protected until they
+// migrate to prepareCheckoutAttempt.
+//
+// ============================================================
+
+export async function getOrCreateCheckoutAttempt(
+  order: CreateOrderInput,
+): Promise<CheckoutAttempt> {
+  const preparation = await prepareCheckoutAttempt(order);
+
+  if (
+    preparation.status === "recovery_required"
+  ) {
+    throw new CheckoutAttemptError(
+      "ATTEMPT_CONFLICT",
+    );
+  }
+
+  return preparation.attempt;
+}
+
+// ============================================================
+// 13. ASSOCIATE ATTEMPT WITH CREATED ORDER
 // ============================================================
 
 export function bindCheckoutAttemptToOrder(
@@ -589,44 +630,80 @@ export function bindCheckoutAttemptToOrder(
 }
 
 // ============================================================
-// 13. APPLY SERVER-REGISTERED REPLACEMENT
+// 14. VALIDATE SERVER-REGISTERED TRANSITION
 // ============================================================
 
-export function replaceCheckoutAttempt(
-  replacement: CheckoutAttemptReplacement,
+function validateTransition(
+  transition: CheckoutAttemptTransition,
+): void {
+  if (
+    !transition ||
+    !isUuid(transition.originalAttemptId) ||
+    !isUuid(transition.replacementAttemptId) ||
+    transition.originalAttemptId.toLowerCase() ===
+      transition.replacementAttemptId.toLowerCase()
+  ) {
+    throw new CheckoutAttemptError(
+      "INVALID_REPLACEMENT",
+    );
+  }
+
+  switch (transition.status) {
+    case "recovered":
+      if (!isUuid(transition.originalOrderId)) {
+        throw new CheckoutAttemptError(
+          "INVALID_REPLACEMENT",
+        );
+      }
+
+      break;
+
+    case "retired":
+      if ("originalOrderId" in transition) {
+        throw new CheckoutAttemptError(
+          "INVALID_REPLACEMENT",
+        );
+      }
+
+      break;
+
+    default:
+      throw new CheckoutAttemptError(
+        "INVALID_REPLACEMENT",
+      );
+  }
+}
+
+// ============================================================
+// 15. APPLY VERIFIED TRANSITION
+// ============================================================
+//
+// Only call this function with a validated response
+// from the authenticated checkout recovery API.
+//
+// Never generate replacement identifiers locally.
+//
+// ============================================================
+
+function applyCheckoutTransition(
+  transition: CheckoutAttemptTransition,
+  requestHash: string,
 ): CheckoutAttempt {
-  // ----------------------------------------------------------
-  // A. Validate server-provided identifiers
-  // ----------------------------------------------------------
+  validateTransition(transition);
 
-  if (
-    !replacement ||
-    !isUuid(replacement.originalAttemptId) ||
-    !isUuid(replacement.originalOrderId) ||
-    !isUuid(replacement.replacementAttemptId)
-  ) {
+  if (!HASH_PATTERN.test(requestHash)) {
     throw new CheckoutAttemptError(
       "INVALID_REPLACEMENT",
     );
   }
 
-  const originalAttemptId = replacement.originalAttemptId.toLowerCase();
+  const originalAttemptId = transition.originalAttemptId.toLowerCase();
 
-  const originalOrderId = replacement.originalOrderId.toLowerCase();
+  const replacementAttemptId = transition.replacementAttemptId.toLowerCase();
 
-  const replacementAttemptId = replacement.replacementAttemptId.toLowerCase();
-
-  if (
-    originalAttemptId === replacementAttemptId
-  ) {
-    throw new CheckoutAttemptError(
-      "INVALID_REPLACEMENT",
-    );
-  }
-
-  // ----------------------------------------------------------
-  // B. Retrieve current checkout attempt
-  // ----------------------------------------------------------
+  const originalOrderId = transition.status === "recovered"
+    ? transition.originalOrderId.toLowerCase()
+    : undefined;
 
   const existingAttempt = getCheckoutAttempt();
 
@@ -637,7 +714,7 @@ export function replaceCheckoutAttempt(
   }
 
   // ----------------------------------------------------------
-  // C. Handle repeated recovery responses safely
+  // A. Handle repeated recovery responses
   // ----------------------------------------------------------
 
   if (
@@ -648,18 +725,24 @@ export function replaceCheckoutAttempt(
       existingAttempt.previousAttemptId?.toLowerCase() !==
         originalAttemptId ||
       existingAttempt.previousOrderId?.toLowerCase() !==
-        originalOrderId
+        originalOrderId ||
+      existingAttempt.requestHash !== requestHash
     ) {
       throw new CheckoutAttemptError(
         "REPLACEMENT_CONFLICT",
       );
     }
 
+    // Never modify an already adopted replacement.
+    //
+    // Its order creation request may already have
+    // reached the backend.
+
     return existingAttempt;
   }
 
   // ----------------------------------------------------------
-  // D. Verify original attempt identity
+  // B. Verify original attempt identity
   // ----------------------------------------------------------
 
   if (
@@ -672,20 +755,7 @@ export function replaceCheckoutAttempt(
   }
 
   // ----------------------------------------------------------
-  // E. Verify original order identity
-  // ----------------------------------------------------------
-
-  if (
-    existingAttempt.orderId?.toLowerCase() !==
-      originalOrderId
-  ) {
-    throw new CheckoutAttemptError(
-      "REPLACEMENT_CONFLICT",
-    );
-  }
-
-  // ----------------------------------------------------------
-  // F. Prevent reuse of the immediately previous attempt
+  // C. Prevent immediate replacement cycles
   // ----------------------------------------------------------
 
   if (
@@ -698,23 +768,69 @@ export function replaceCheckoutAttempt(
   }
 
   // ----------------------------------------------------------
-  // G. Construct replacement attempt
+  // D. Verify previous order identity
+  // ----------------------------------------------------------
+
+  if (transition.status === "retired") {
+    // An attempt associated with a known order
+    // cannot be retired as an uncreated attempt.
+
+    if (existingAttempt.orderId) {
+      throw new CheckoutAttemptError(
+        "ORDER_CONFLICT",
+      );
+    }
+  } else {
+    // The browser may have lost the original
+    // order creation response.
+    //
+    // An unbound local attempt can therefore
+    // recover a server-confirmed original order.
+    //
+    // A conflicting known order is never accepted.
+
+    if (
+      existingAttempt.orderId &&
+      existingAttempt.orderId.toLowerCase() !==
+        originalOrderId
+    ) {
+      throw new CheckoutAttemptError(
+        "ORDER_CONFLICT",
+      );
+    }
+
+    if (
+      existingAttempt.previousOrderId?.toLowerCase() ===
+        originalOrderId
+    ) {
+      throw new CheckoutAttemptError(
+        "ORDER_CONFLICT",
+      );
+    }
+  }
+
+  // ----------------------------------------------------------
+  // E. Construct the new checkout attempt
   // ----------------------------------------------------------
 
   const nextAttempt: CheckoutAttempt = {
     attemptId: replacementAttemptId,
 
-    requestHash: existingAttempt.requestHash,
+    requestHash,
 
     createdAt: Date.now(),
 
     previousAttemptId: originalAttemptId,
 
-    previousOrderId: originalOrderId,
+    ...(originalOrderId
+      ? {
+        previousOrderId: originalOrderId,
+      }
+      : {}),
   };
 
   // ----------------------------------------------------------
-  // H. Persist replacement before creating another order
+  // F. Persist before sending another order request
   // ----------------------------------------------------------
 
   saveCheckoutAttempt(nextAttempt);
@@ -723,7 +839,68 @@ export function replaceCheckoutAttempt(
 }
 
 // ============================================================
-// 14. COMPLETE MATCHING CHECKOUT ATTEMPT
+// 16. ADOPT RECOVERY WITH CURRENT CHECKOUT DETAILS
+// ============================================================
+//
+// The new fingerprint is calculated from the
+// customer's current verified checkout input.
+//
+// The original attempt is never rewritten.
+//
+// ============================================================
+
+export async function adoptCheckoutRecovery(
+  transition: CheckoutAttemptTransition,
+  order: CreateOrderInput,
+): Promise<CheckoutAttempt> {
+  validateTransition(transition);
+
+  const requestHash = await createRequestHash(order);
+
+  // applyCheckoutTransition reads the current
+  // stored attempt again after asynchronous hashing.
+
+  return applyCheckoutTransition(
+    transition,
+    requestHash,
+  );
+}
+
+// ============================================================
+// 17. LEGACY REPLACEMENT COMPATIBILITY
+// ============================================================
+//
+// Existing callers can still adopt a replacement
+// without changing the original request fingerprint.
+//
+// New checkout consumers should use
+// adoptCheckoutRecovery instead.
+//
+// ============================================================
+
+export function replaceCheckoutAttempt(
+  replacement: CheckoutAttemptReplacement,
+): CheckoutAttempt {
+  const existingAttempt = getCheckoutAttempt();
+
+  if (!existingAttempt) {
+    throw new CheckoutAttemptError(
+      "REPLACEMENT_CONFLICT",
+    );
+  }
+
+  return applyCheckoutTransition(
+    {
+      ...replacement,
+
+      status: "recovered",
+    },
+    existingAttempt.requestHash,
+  );
+}
+
+// ============================================================
+// 18. COMPLETE MATCHING CHECKOUT ATTEMPT
 // ============================================================
 
 export function completeCheckoutAttempt(

@@ -5,6 +5,10 @@ import { z } from "zod";
 import { requireCartUser } from "../../auth/cartAuth.js";
 
 import {
+  CheckoutAttemptRetiredError,
+} from "./checkoutAttemptRetiredError.js";
+
+import {
   createRecoverableCheckoutToken,
   verifyCheckoutToken,
 } from "./checkoutToken.js";
@@ -884,6 +888,16 @@ export function createStripeCheckoutRouter({
           recovered: checkout.status === "recovered",
         });
       } catch (error) {
+        if (
+          error instanceof CheckoutAttemptRetiredError
+        ) {
+          return res.status(409).json({
+            code: "CHECKOUT_ATTEMPT_RETIRED",
+
+            error: "Tu sesión de compra ha cambiado.",
+          });
+        }
+
         if (error instanceof CommerceConfigurationError) {
           return res.status(503).json({
             code: "COMMERCE_UNAVAILABLE",

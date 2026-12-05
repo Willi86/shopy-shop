@@ -34,9 +34,9 @@ import {
 
 import {
   CheckoutAttemptError,
-  getOrCreateCheckoutAttempt,
+  prepareCheckoutAttempt,
+  adoptCheckoutRecovery,
   bindCheckoutAttemptToOrder,
-  replaceCheckoutAttempt,
 } from "../services/checkoutAttemptService";
 
 import {
@@ -653,7 +653,9 @@ function CheckoutPage() {
   // 12. IDEMPOTENT CHECKOUT SUBMISSION
   // ==========================================================
 
-  async function handleSubmit(event: FormEvent<HTMLFormElement>) {
+  async function handleSubmit(
+    event: FormEvent<HTMLFormElement>,
+  ) {
     event.preventDefault();
 
     if (submissionLockRef.current) {
@@ -666,6 +668,10 @@ function CheckoutPage() {
       return;
     }
 
+    // --------------------------------------------------------
+    // A. Validate customer information
+    // --------------------------------------------------------
+
     if (
       !firstName.trim() ||
       !lastName.trim() ||
@@ -674,14 +680,18 @@ function CheckoutPage() {
       !city.trim()
     ) {
       setSubmitError(
-        "Comprueba que todos los datos obligatorios estén completos.",
+        "Completa los datos obligatorios.",
       );
 
       return;
     }
 
-    if (!isMainlandPostalCode(normalizedPostalCode)) {
-      setSubmitError("Actualmente solo realizamos envíos a España peninsular.");
+    if (
+      !isMainlandPostalCode(normalizedPostalCode)
+    ) {
+      setSubmitError(
+        "Solo realizamos envíos a España peninsular.",
+      );
 
       return;
     }
@@ -690,23 +700,28 @@ function CheckoutPage() {
 
     try {
       // ------------------------------------------------------
-      // A. Verify persisted cart
+      // B. Verify persisted cart
       // ------------------------------------------------------
 
       setSubmissionStage("verifying-cart");
 
-      const verifiedItems = await prepareCheckout();
+      const verifiedItems =
+        await prepareCheckout();
 
       if (verifiedItems.length === 0) {
-        throw new OrderServiceError("INVALID_CART", 400);
+        throw new OrderServiceError(
+          "INVALID_CART",
+          400,
+        );
       }
 
       // ------------------------------------------------------
-      // B. Build normalized checkout request
+      // C. Build normalized checkout request
       // ------------------------------------------------------
 
       const orderInput: CreateOrderInput = {
-        customerName: `${firstName.trim()} ${lastName.trim()}`.trim(),
+        customerName:
+          `${firstName.trim()} ${lastName.trim()}`.trim(),
 
         customerEmail: email.trim(),
 
@@ -722,43 +737,216 @@ function CheckoutPage() {
       };
 
       // ------------------------------------------------------
-      // C. Load or create persistent checkout attempt
+      // D. Prepare persistent checkout attempt
       // ------------------------------------------------------
 
-      let checkoutAttempt = await getOrCreateCheckoutAttempt(orderInput);
+      const preparation =
+        await prepareCheckoutAttempt(orderInput);
 
-      const MAX_RECOVERIES = 1;
+      let checkoutAttempt = preparation.attempt;
+
+      const MAX_RECOVERIES = 2;
 
       let recoveryCount = 0;
 
       // ------------------------------------------------------
-      // D. Safely replace an expired checkout attempt
+      // E. Open existing confirmed order
+      // ------------------------------------------------------
+      //
+      // Never create another payment when recovery
+      // discovers a paid or refunded order.
+      //
       // ------------------------------------------------------
 
-      async function recoverCurrentAttempt() {
-        if (recoveryCount >= MAX_RECOVERIES || !checkoutAttempt.orderId) {
-          throw new OrderServiceError("CHECKOUT_ATTEMPT_EXPIRED", 409);
-        }
+      async function openExistingOrder(
+        orderId: string,
+        checkoutToken?: string,
+      ): Promise<void> {
+        setSubmissionStage("recovering-order");
 
-        setSubmissionStage("creating-order");
-
-        const replacement = await recoverCheckoutAttempt(
+        bindCheckoutAttemptToOrder(
           checkoutAttempt.attemptId,
+          orderId,
         );
 
-        if (
-          replacement.originalOrderId !== checkoutAttempt.orderId.toLowerCase()
-        ) {
-          throw new CheckoutAttemptError("REPLACEMENT_CONFLICT");
+        let confirmation;
+
+        try {
+          confirmation =
+            await getOrderConfirmation(orderId);
+        } catch (error) {
+          // Refunded recovery responses do not
+          // contain a checkout authorization token.
+          //
+          // Existing order access is required
+          // in that case.
+
+          if (!checkoutToken) {
+            throw error;
+          }
+
+          await createOrderAccess(
+            orderId,
+            checkoutToken,
+          );
+
+          confirmation =
+            await getOrderConfirmation(orderId);
         }
 
-        checkoutAttempt = replaceCheckoutAttempt(replacement);
+        if (
+          confirmation.orderId.toLowerCase() !==
+          orderId.toLowerCase()
+        ) {
+          throw new CheckoutAttemptError(
+            "ORDER_CONFLICT",
+          );
+        }
 
-        recoveryCount += 1;
+        setSubmissionStage("redirecting");
+
+        await navigate(
+          `/checkout/success?order_id=${encodeURIComponent(
+            orderId,
+          )}`,
+          {
+            replace: true,
+          },
+        );
       }
 
       // ------------------------------------------------------
-      // E. Create, recover or replace checkout
+      // F. Resolve previous checkout attempt
+      // ------------------------------------------------------
+
+      async function recoverCurrentAttempt():
+        Promise<"continue" | "finished"> {
+        if (recoveryCount >= MAX_RECOVERIES) {
+          throw new CheckoutRecoveryError(
+            "CHECKOUT_RECOVERY_PENDING",
+            409,
+          );
+        }
+
+        recoveryCount += 1;
+
+        setSubmissionStage("recovering-order");
+
+        const recovery =
+          await recoverCheckoutAttempt(
+            checkoutAttempt.attemptId,
+          );
+
+        if (
+          recovery.originalAttemptId !==
+          checkoutAttempt.attemptId.toLowerCase()
+        ) {
+          throw new CheckoutAttemptError(
+            "REPLACEMENT_CONFLICT",
+          );
+        }
+
+        // ----------------------------------------------------
+        // F.1 No order was created
+        // ----------------------------------------------------
+
+        if (recovery.status === "retired") {
+          checkoutAttempt =
+            await adoptCheckoutRecovery(
+              recovery,
+              orderInput,
+            );
+
+          return "continue";
+        }
+
+        // ----------------------------------------------------
+        // F.2 Verify known original order
+        // ----------------------------------------------------
+
+        if (
+          checkoutAttempt.orderId &&
+          recovery.originalOrderId !==
+            checkoutAttempt.orderId.toLowerCase()
+        ) {
+          throw new CheckoutAttemptError(
+            "ORDER_CONFLICT",
+          );
+        }
+
+        // ----------------------------------------------------
+        // F.3 Previous order safely cancelled
+        // ----------------------------------------------------
+
+        if (recovery.status === "recovered") {
+          checkoutAttempt =
+            await adoptCheckoutRecovery(
+              recovery,
+              orderInput,
+            );
+
+          return "continue";
+        }
+
+        // ----------------------------------------------------
+        // F.4 Previous payment succeeded
+        // ----------------------------------------------------
+
+        if (recovery.status === "paid") {
+          await openExistingOrder(
+            recovery.originalOrderId,
+            recovery.checkoutToken,
+          );
+
+          return "finished";
+        }
+
+        // ----------------------------------------------------
+        // F.5 Previous payment refunded
+        // ----------------------------------------------------
+
+        if (
+          recovery.status === "refunded" ||
+          recovery.status === "partially_refunded"
+        ) {
+          await openExistingOrder(
+            recovery.originalOrderId,
+          );
+
+          return "finished";
+        }
+
+        throw new CheckoutRecoveryError(
+          "INVALID_RECOVERY_RESPONSE",
+          502,
+        );
+      }
+
+      // ------------------------------------------------------
+      // G. Recover changed checkout details
+      // ------------------------------------------------------
+      //
+      // A changed fingerprint no longer permanently
+      // blocks the customer.
+      //
+      // The backend must confirm a safe replacement
+      // before another order can be created.
+      //
+      // ------------------------------------------------------
+
+      if (
+        preparation.status === "recovery_required"
+      ) {
+        const outcome =
+          await recoverCurrentAttempt();
+
+        if (outcome === "finished") {
+          return;
+        }
+      }
+
+      // ------------------------------------------------------
+      // H. Create or resume checkout
       // ------------------------------------------------------
 
       while (true) {
@@ -772,22 +960,34 @@ function CheckoutPage() {
             checkoutAttempt.attemptId,
           );
         } catch (error) {
-          if (
+          const canRecover =
             error instanceof OrderServiceError &&
-            error.code === "CHECKOUT_ATTEMPT_EXPIRED" &&
-            checkoutAttempt.orderId &&
-            recoveryCount < MAX_RECOVERIES
-          ) {
-            await recoverCurrentAttempt();
+            (
+              error.code ===
+                "CHECKOUT_ATTEMPT_EXPIRED" ||
+              error.code ===
+                "CHECKOUT_ATTEMPT_RETIRED" ||
+              error.code ===
+                "CHECKOUT_ATTEMPT_CONFLICT"
+            ) &&
+            recoveryCount < MAX_RECOVERIES;
 
-            continue;
+          if (!canRecover) {
+            throw error;
           }
 
-          throw error;
+          const outcome =
+            await recoverCurrentAttempt();
+
+          if (outcome === "finished") {
+            return;
+          }
+
+          continue;
         }
 
         // ----------------------------------------------------
-        // F. Bind order to the active checkout attempt
+        // I. Bind order to the active attempt
         // ----------------------------------------------------
 
         bindCheckoutAttemptToOrder(
@@ -802,73 +1002,60 @@ function CheckoutPage() {
         };
 
         // ----------------------------------------------------
-        // G. Recover previously confirmed payments
+        // J. Previously confirmed payment
         // ----------------------------------------------------
 
-        const hasConfirmedPayment =
+        if (
           currentOrder.paymentStatus === "paid" ||
           currentOrder.paymentStatus === "refunded" ||
-          currentOrder.paymentStatus === "partially_refunded";
-
-        if (hasConfirmedPayment) {
-          setSubmissionStage("recovering-order");
-
-          let confirmation;
-
-          try {
-            confirmation = await getOrderConfirmation(currentOrder.orderId);
-          } catch {
-            await createOrderAccess(
-              currentOrder.orderId,
-              currentOrder.checkoutToken,
-            );
-
-            confirmation = await getOrderConfirmation(currentOrder.orderId);
-          }
-
-          if (confirmation.orderId !== currentOrder.orderId) {
-            throw new Error("Order confirmation mismatch");
-          }
-
-          await navigate(
-            `/checkout/success?order_id=${encodeURIComponent(
-              currentOrder.orderId,
-            )}`,
-            {
-              replace: true,
-            },
+          currentOrder.paymentStatus ===
+            "partially_refunded"
+        ) {
+          await openExistingOrder(
+            currentOrder.orderId,
+            currentOrder.checkoutToken,
           );
 
           return;
         }
 
         // ----------------------------------------------------
-        // H. Resume interrupted recovery
+        // K. Resume cancelled or failed checkout
         // ----------------------------------------------------
 
         if (
-          currentOrder.paymentStatus === "pending" &&
-          currentOrder.orderStatus === "cancelled" &&
-          recoveryCount < MAX_RECOVERIES
+          (
+            currentOrder.paymentStatus === "pending" &&
+            currentOrder.orderStatus === "cancelled"
+          ) ||
+          currentOrder.paymentStatus === "failed"
         ) {
-          await recoverCurrentAttempt();
+          const outcome =
+            await recoverCurrentAttempt();
+
+          if (outcome === "finished") {
+            return;
+          }
 
           continue;
         }
 
         // ----------------------------------------------------
-        // I. Verify order remains payable
+        // L. Verify order remains payable
         // ----------------------------------------------------
 
         if (
           currentOrder.paymentStatus !== "pending" ||
           currentOrder.orderStatus !== "active"
         ) {
-          throw new OrderServiceError("CHECKOUT_ATTEMPT_EXPIRED", 409);
+          throw new CheckoutRecoveryError(
+            "CHECKOUT_NOT_RECOVERABLE",
+            409,
+          );
         }
 
         // ----------------------------------------------------
-        // J. Create or reuse Stripe payment session
+        // M. Create or reuse Stripe payment session
         // ----------------------------------------------------
 
         setSubmissionStage("creating-payment");
@@ -876,20 +1063,20 @@ function CheckoutPage() {
         let checkout;
 
         try {
-          checkout = await createStripeCheckout(currentOrder);
+          checkout =
+            await createStripeCheckout(currentOrder);
         } catch (error) {
-          // A payment conflict does not automatically
-          // mean that the original session has expired.
-          //
-          // The backend independently verifies Stripe
-          // and the database before allowing replacement.
-
           if (
             error instanceof StripeCheckoutError &&
             error.statusCode === 409 &&
             recoveryCount < MAX_RECOVERIES
           ) {
-            await recoverCurrentAttempt();
+            const outcome =
+              await recoverCurrentAttempt();
+
+            if (outcome === "finished") {
+              return;
+            }
 
             continue;
           }
@@ -898,7 +1085,7 @@ function CheckoutPage() {
         }
 
         // ----------------------------------------------------
-        // K. Preserve checkout authorization
+        // N. Preserve checkout authorization
         // ----------------------------------------------------
 
         saveCheckoutAuthorization({
@@ -910,7 +1097,7 @@ function CheckoutPage() {
         });
 
         // ----------------------------------------------------
-        // L. Redirect to Stripe Checkout
+        // O. Redirect to Stripe Checkout
         // ----------------------------------------------------
 
         setSubmissionStage("redirecting");
@@ -920,7 +1107,9 @@ function CheckoutPage() {
         return;
       }
     } catch (error) {
-      setSubmitError(getCheckoutErrorMessage(error));
+      setSubmitError(
+        getCheckoutErrorMessage(error),
+      );
 
       submissionLockRef.current = false;
 

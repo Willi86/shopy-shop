@@ -73,6 +73,7 @@ type OrderErrorCode =
   | "ORDER_CREATION_FAILED"
   | "CHECKOUT_ATTEMPT_CONFLICT"
   | "CHECKOUT_ATTEMPT_EXPIRED"
+  | "CHECKOUT_ATTEMPT_RETIRED"
   | "CHECKOUT_AUTHORIZATION_CONFLICT"
   | "SHIPPING_UNAVAILABLE"
   | "INVALID_PICKUP_POINT"
@@ -155,6 +156,9 @@ const ERROR_MESSAGES: Record<OrderErrorCode, string> = {
 
   CHECKOUT_ATTEMPT_EXPIRED:
     "Necesitamos comprobar el estado de tu pedido anterior. Contacta con nosotros si no puedes continuar.",
+
+  CHECKOUT_ATTEMPT_RETIRED:
+    "Tu sesión de compra ha cambiado.",
 
   CHECKOUT_AUTHORIZATION_CONFLICT:
     "No hemos podido acceder a tu pedido anterior. Contacta con nosotros para que podamos ayudarte.",
@@ -577,6 +581,13 @@ function createResponseError(
       return new OrderServiceError(
         "CHECKOUT_ATTEMPT_EXPIRED",
         statusCode,
+      );
+
+    case "CHECKOUT_ATTEMPT_RETIRED":
+      return new OrderServiceError(
+        "CHECKOUT_ATTEMPT_RETIRED",
+        statusCode,
+        false,
       );
 
     case "CHECKOUT_AUTHORIZATION_CONFLICT":

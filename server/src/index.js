@@ -1,3 +1,8 @@
+import {
+  CheckoutAttemptRetiredError,
+  isCheckoutAttemptRetirementRejection,
+} from "./payments/checkoutAttemptRetiredError.js";
+
 import "dotenv/config";
 
 // ============================================================
@@ -192,6 +197,17 @@ async function paymentDb(path, options = {}) {
       code:
         typeof data?.code === "string" ? data.code : "DATABASE_REQUEST_FAILED",
     });
+
+    // Only classify the exact retirement protection
+    // rejection from the order creation RPC.
+
+    if (
+      path ===
+        "/rest/v1/rpc/create_idempotent_checkout_order" &&
+      isCheckoutAttemptRetirementRejection(data)
+    ) {
+      throw new CheckoutAttemptRetiredError();
+    }
 
     throw new Error(`Supabase request failed: ${response.status}`);
   }

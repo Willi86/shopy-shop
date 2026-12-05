@@ -13,43 +13,113 @@ const API_URL = (
   "http://localhost:3001"
 ).replace(/\/+$/, "");
 
-const REQUEST_TIMEOUT_MS = 30_000;
+const REQUEST_TIMEOUT_MS = 60_000;
 
 const MAX_ATTEMPTS = 3;
+
+const MAX_RETRY_DELAY_MS = 15_000;
 
 const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
+const SESSION_PATTERN = /^cs_test_[a-zA-Z0-9_]+$/;
+
+const TOKEN_PATTERN = /^[a-f0-9]{64}$/;
+
 // ============================================================
-// 2. ERROR HANDLING
+// 2. PUBLIC RECOVERY CONTRACTS
 // ============================================================
+
+export type CheckoutRetiredResult = {
+  status: "retired";
+
+  originalAttemptId: string;
+
+  replacementAttemptId: string;
+};
+
+export type CheckoutRecoveredResult = CheckoutAttemptReplacement & {
+  status: "recovered";
+};
+
+export type CheckoutPaidResult = {
+  status: "paid";
+
+  originalOrderId: string;
+
+  originalAttemptId: string;
+
+  sessionId: string;
+
+  checkoutToken: string;
+};
+
+export type CheckoutRefundedResult = {
+  status: "refunded" | "partially_refunded";
+
+  originalOrderId: string;
+
+  originalAttemptId: string;
+};
+
+export type CheckoutRecoveryResult =
+  | CheckoutRetiredResult
+  | CheckoutRecoveredResult
+  | CheckoutPaidResult
+  | CheckoutRefundedResult;
+
+// ============================================================
+// 3. ERROR HANDLING
+// ============================================================
+
+const NON_RETRYABLE_CODES = new Set([
+  "CHECKOUT_SESSION_UNRESOLVED",
+  "CHECKOUT_PAYMENT_FAILED",
+  "CHECKOUT_NOT_RECOVERABLE",
+  "RECOVERY_UNAUTHORIZED",
+  "RECOVERY_ATTEMPT_MISMATCH",
+  "CHECKOUT_ATTEMPT_CONFLICT",
+  "CHECKOUT_AUTHORIZATION_CONFLICT",
+  "INVALID_RECOVERY_REQUEST",
+]);
 
 function getErrorMessage(code: string): string {
   switch (code) {
     case "CART_AUTH_REQUIRED":
     case "CART_AUTH_INVALID":
-      return "Tu sesión de compra ha caducado. Actualiza la página para continuar.";
+      return "Tu sesión ha caducado. Actualiza la página.";
 
     case "CART_AUTH_UNAVAILABLE":
-      return "No hemos podido acceder a tu carrito. Inténtalo de nuevo en unos instantes.";
+      return "No hemos podido acceder a tu carrito.";
 
     case "RECOVERY_CONNECTION_FAILED":
-      return "No hemos podido conectar con el servicio de compra. Comprueba tu conexión e inténtalo de nuevo.";
+      return "Comprueba tu conexión e inténtalo de nuevo.";
 
     case "RECOVERY_TIMEOUT":
-      return "Estamos tardando más de lo habitual en recuperar tu pedido. Inténtalo de nuevo en unos instantes.";
+    case "CHECKOUT_RECOVERY_PENDING":
+      return "Estamos comprobando tu pedido. Inténtalo en unos instantes.";
+
+    case "CHECKOUT_SESSION_UNRESOLVED":
+      return "Tu pedido anterior sigue pendiente de comprobación.";
+
+    case "CHECKOUT_PAYMENT_FAILED":
+      return "No se ha podido completar el pago.";
+
+    case "RECOVERY_UNAUTHORIZED":
+      return "No hemos podido verificar tu pedido.";
 
     case "INVALID_RECOVERY_REQUEST":
     case "INVALID_RECOVERY_RESPONSE":
     case "RECOVERY_ATTEMPT_MISMATCH":
-      return "No hemos podido verificar tu pedido anterior de forma segura.";
+      return "No hemos podido verificar tu compra de forma segura.";
 
     case "CHECKOUT_ATTEMPT_CONFLICT":
     case "CHECKOUT_AUTHORIZATION_CONFLICT":
-      return "Necesitamos comprobar tu pedido anterior. Contacta con nosotros si necesitas ayuda.";
+    case "CHECKOUT_NOT_RECOVERABLE":
+      return "Necesitamos comprobar tu pedido anterior.";
 
     default:
-      return "No hemos podido recuperar tu pedido en este momento. Inténtalo de nuevo en unos instantes.";
+      return "No hemos podido actualizar tu compra. Inténtalo de nuevo.";
   }
 }
 
@@ -60,10 +130,13 @@ export class CheckoutRecoveryError extends Error {
 
   readonly retryable: boolean;
 
+  readonly retryAfterMs?: number;
+
   constructor(
     code: string,
     statusCode: number,
     retryable = false,
+    retryAfterMs?: number,
   ) {
     super(getErrorMessage(code));
 
@@ -74,17 +147,48 @@ export class CheckoutRecoveryError extends Error {
     this.statusCode = statusCode;
 
     this.retryable = retryable;
+
+    this.retryAfterMs = retryAfterMs;
   }
 }
 
 // ============================================================
-// 3. RESPONSE VALIDATION
+// 4. VALIDATION HELPERS
 // ============================================================
+
+function isRecord(
+  value: unknown,
+): value is Record<string, unknown> {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    !Array.isArray(value)
+  );
+}
 
 function isUuid(value: unknown): value is string {
   return (
     typeof value === "string" &&
     UUID_PATTERN.test(value)
+  );
+}
+
+function isSessionId(
+  value: unknown,
+): value is string {
+  return (
+    typeof value === "string" &&
+    value.length <= 255 &&
+    SESSION_PATTERN.test(value)
+  );
+}
+
+function isCheckoutToken(
+  value: unknown,
+): value is string {
+  return (
+    typeof value === "string" &&
+    TOKEN_PATTERN.test(value)
   );
 }
 
@@ -98,38 +202,9 @@ function isTransientStatus(
   );
 }
 
-function isRecoveryResponse(
-  value: unknown,
-): value is CheckoutAttemptReplacement & {
-  status: "recovered";
-} {
-  if (
-    typeof value !== "object" ||
-    value === null ||
-    Array.isArray(value)
-  ) {
-    return false;
-  }
-
-  return (
-    "status" in value &&
-    value.status === "recovered" &&
-    "originalAttemptId" in value &&
-    isUuid(value.originalAttemptId) &&
-    "originalOrderId" in value &&
-    isUuid(value.originalOrderId) &&
-    "replacementAttemptId" in value &&
-    isUuid(value.replacementAttemptId) &&
-    value.originalAttemptId.toLowerCase() !==
-      value.replacementAttemptId.toLowerCase()
-  );
-}
-
 function getErrorCode(value: unknown): string {
   if (
-    typeof value === "object" &&
-    value !== null &&
-    "code" in value &&
+    isRecord(value) &&
     typeof value.code === "string" &&
     value.code.length > 0
   ) {
@@ -140,7 +215,179 @@ function getErrorCode(value: unknown): string {
 }
 
 // ============================================================
-// 4. AUTHENTICATED CART SESSION
+// 5. RETRY-AFTER SUPPORT
+// ============================================================
+
+function parseRetryAfter(
+  value: string | null,
+): number | undefined {
+  if (!value) {
+    return undefined;
+  }
+
+  const normalized = value.trim();
+
+  if (/^\d+$/.test(normalized)) {
+    const seconds = Number(normalized);
+
+    if (Number.isFinite(seconds)) {
+      return seconds * 1_000;
+    }
+
+    return undefined;
+  }
+
+  const retryTime = Date.parse(normalized);
+
+  if (!Number.isFinite(retryTime)) {
+    return undefined;
+  }
+
+  return Math.max(
+    0,
+    retryTime - Date.now(),
+  );
+}
+
+// ============================================================
+// 6. PARSE SUCCESSFUL RECOVERY RESPONSE
+// ============================================================
+
+function parseRecoveryResponse(
+  payload: unknown,
+  attemptId: string,
+  statusCode: number,
+): CheckoutRecoveryResult {
+  const invalidResponse = () =>
+    new CheckoutRecoveryError(
+      "INVALID_RECOVERY_RESPONSE",
+      statusCode,
+    );
+
+  if (
+    !isRecord(payload) ||
+    !isUuid(payload.originalAttemptId)
+  ) {
+    throw invalidResponse();
+  }
+
+  const originalAttemptId = payload.originalAttemptId.toLowerCase();
+
+  if (originalAttemptId !== attemptId) {
+    throw new CheckoutRecoveryError(
+      "RECOVERY_ATTEMPT_MISMATCH",
+      statusCode,
+    );
+  }
+
+  // ----------------------------------------------------------
+  // A. Attempt retired before order creation
+  // ----------------------------------------------------------
+
+  if (payload.status === "retired") {
+    if (
+      !isUuid(payload.replacementAttemptId) ||
+      payload.replacementAttemptId.toLowerCase() ===
+        originalAttemptId ||
+      "originalOrderId" in payload
+    ) {
+      throw invalidResponse();
+    }
+
+    return {
+      status: "retired",
+
+      originalAttemptId,
+
+      replacementAttemptId: payload.replacementAttemptId.toLowerCase(),
+    };
+  }
+
+  // ----------------------------------------------------------
+  // B. All other outcomes require an original order
+  // ----------------------------------------------------------
+
+  if (!isUuid(payload.originalOrderId)) {
+    throw invalidResponse();
+  }
+
+  const originalOrderId = payload.originalOrderId.toLowerCase();
+
+  // ----------------------------------------------------------
+  // C. Safely recovered order
+  // ----------------------------------------------------------
+
+  if (payload.status === "recovered") {
+    if (
+      !isUuid(payload.replacementAttemptId) ||
+      payload.replacementAttemptId.toLowerCase() ===
+        originalAttemptId
+    ) {
+      throw invalidResponse();
+    }
+
+    return {
+      status: "recovered",
+
+      originalAttemptId,
+
+      originalOrderId,
+
+      replacementAttemptId: payload.replacementAttemptId.toLowerCase(),
+    };
+  }
+
+  // ----------------------------------------------------------
+  // D. Previously successful payment
+  // ----------------------------------------------------------
+
+  if (payload.status === "paid") {
+    if (
+      !isSessionId(payload.sessionId) ||
+      !isCheckoutToken(payload.checkoutToken)
+    ) {
+      throw invalidResponse();
+    }
+
+    return {
+      status: "paid",
+
+      originalAttemptId,
+
+      originalOrderId,
+
+      sessionId: payload.sessionId,
+
+      checkoutToken: payload.checkoutToken,
+    };
+  }
+
+  // ----------------------------------------------------------
+  // E. Previously refunded payment
+  // ----------------------------------------------------------
+
+  if (
+    payload.status === "refunded" ||
+    payload.status === "partially_refunded"
+  ) {
+    return {
+      status: payload.status,
+
+      originalAttemptId,
+
+      originalOrderId,
+    };
+  }
+
+  // ----------------------------------------------------------
+  // F. Reject unknown successful responses
+  // ----------------------------------------------------------
+
+  throw invalidResponse();
+}
+
+// ============================================================
+// 7. AUTHENTICATED CART SESSION
 // ============================================================
 
 async function getCartAccessToken(): Promise<string> {
@@ -171,12 +418,13 @@ async function getCartAccessToken(): Promise<string> {
     throw new CheckoutRecoveryError(
       "CART_AUTH_UNAVAILABLE",
       503,
+      true,
     );
   }
 }
 
 // ============================================================
-// 5. ABORTABLE RETRY DELAY
+// 8. ABORTABLE RETRY DELAY
 // ============================================================
 
 function wait(
@@ -216,14 +464,14 @@ function wait(
 }
 
 // ============================================================
-// 6. RECOVERY REQUEST
+// 9. RECOVERY REQUEST
 // ============================================================
 
 async function requestRecovery(
   attemptId: string,
   accessToken: string,
   signal?: AbortSignal,
-): Promise<CheckoutAttemptReplacement> {
+): Promise<CheckoutRecoveryResult> {
   const timeoutSignal = AbortSignal.timeout(
     REQUEST_TIMEOUT_MS,
   );
@@ -238,7 +486,7 @@ async function requestRecovery(
   let response: Response;
 
   // ----------------------------------------------------------
-  // A. Send authenticated recovery request
+  // A. Send authenticated request
   // ----------------------------------------------------------
 
   try {
@@ -267,9 +515,7 @@ async function requestRecovery(
       },
     );
   } catch {
-    if (signal?.aborted) {
-      signal.throwIfAborted();
-    }
+    signal?.throwIfAborted();
 
     if (timeoutSignal.aborted) {
       throw new CheckoutRecoveryError(
@@ -287,7 +533,15 @@ async function requestRecovery(
   }
 
   // ----------------------------------------------------------
-  // B. Validate response content type
+  // B. Read retry instructions
+  // ----------------------------------------------------------
+
+  const retryAfterMs = parseRetryAfter(
+    response.headers.get("Retry-After"),
+  );
+
+  // ----------------------------------------------------------
+  // C. Validate response content type
   // ----------------------------------------------------------
 
   const contentType = (
@@ -298,13 +552,13 @@ async function requestRecovery(
     throw new CheckoutRecoveryError(
       "INVALID_RECOVERY_RESPONSE",
       response.status,
-      response.ok ||
-        isTransientStatus(response.status),
+      isTransientStatus(response.status),
+      retryAfterMs,
     );
   }
 
   // ----------------------------------------------------------
-  // C. Parse response
+  // D. Parse response body
   // ----------------------------------------------------------
 
   let payload: unknown;
@@ -325,68 +579,50 @@ async function requestRecovery(
     throw new CheckoutRecoveryError(
       "INVALID_RECOVERY_RESPONSE",
       response.status,
-      response.ok ||
-        isTransientStatus(response.status),
+      isTransientStatus(response.status),
+      retryAfterMs,
     );
   }
 
   signal?.throwIfAborted();
 
   // ----------------------------------------------------------
-  // D. Handle backend errors
+  // E. Handle backend errors
   // ----------------------------------------------------------
 
   if (!response.ok) {
+    const code = getErrorCode(payload);
+
+    const retryable = isTransientStatus(response.status) &&
+      !NON_RETRYABLE_CODES.has(code);
+
     throw new CheckoutRecoveryError(
-      getErrorCode(payload),
+      code,
       response.status,
-      isTransientStatus(response.status),
+      retryable,
+      retryAfterMs,
     );
   }
 
   // ----------------------------------------------------------
-  // E. Validate successful recovery response
+  // F. Validate successful response
   // ----------------------------------------------------------
 
-  if (!isRecoveryResponse(payload)) {
-    throw new CheckoutRecoveryError(
-      "INVALID_RECOVERY_RESPONSE",
-      response.status,
-      true,
-    );
-  }
-
-  // ----------------------------------------------------------
-  // F. Verify original checkout attempt identity
-  // ----------------------------------------------------------
-
-  if (
-    payload.originalAttemptId.toLowerCase() !==
-      attemptId
-  ) {
-    throw new CheckoutRecoveryError(
-      "RECOVERY_ATTEMPT_MISMATCH",
-      response.status,
-    );
-  }
-
-  return {
-    originalAttemptId: payload.originalAttemptId.toLowerCase(),
-
-    originalOrderId: payload.originalOrderId.toLowerCase(),
-
-    replacementAttemptId: payload.replacementAttemptId.toLowerCase(),
-  };
+  return parseRecoveryResponse(
+    payload,
+    attemptId,
+    response.status,
+  );
 }
 
 // ============================================================
-// 7. PUBLIC CHECKOUT RECOVERY SERVICE
+// 10. PUBLIC CHECKOUT RECOVERY SERVICE
 // ============================================================
 
 export async function recoverCheckoutAttempt(
   attemptId: string,
   signal?: AbortSignal,
-): Promise<CheckoutAttemptReplacement> {
+): Promise<CheckoutRecoveryResult> {
   if (!isUuid(attemptId)) {
     throw new CheckoutRecoveryError(
       "INVALID_RECOVERY_REQUEST",
@@ -398,11 +634,9 @@ export async function recoverCheckoutAttempt(
 
   signal?.throwIfAborted();
 
-  const accessToken = await getCartAccessToken();
-
-  // ==========================================================
-  // BOUNDED AUTOMATIC RECOVERY
-  // ==========================================================
+  // ----------------------------------------------------------
+  // Bounded automatic retries
+  // ----------------------------------------------------------
 
   for (
     let attempt = 1;
@@ -412,6 +646,12 @@ export async function recoverCheckoutAttempt(
     signal?.throwIfAborted();
 
     try {
+      // Refresh authentication before each request.
+
+      const accessToken = await getCartAccessToken();
+
+      signal?.throwIfAborted();
+
       return await requestRecovery(
         normalizedAttemptId,
         accessToken,
@@ -428,15 +668,23 @@ export async function recoverCheckoutAttempt(
         throw error;
       }
 
-      // Always retry the original checkout attempt.
-      //
-      // The backend is responsible for registering
-      // and returning the replacement attempt.
-      //
-      // Never generate replacement identifiers here.
+      // Respect the backend's retry instructions.
+
+      const retryDelay = error.retryAfterMs ??
+        attempt * 3_000;
+
+      // Avoid unexpectedly long automatic waiting.
+      // Let the customer retry manually instead.
+
+      if (retryDelay > MAX_RETRY_DELAY_MS) {
+        throw error;
+      }
+
+      // Always retry the original attempt.
+      // Never generate replacement IDs here.
 
       await wait(
-        attempt * 2_000,
+        retryDelay,
         signal,
       );
     }
