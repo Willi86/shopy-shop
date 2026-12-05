@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 
 import { Link, useNavigate, useSearchParams } from "react-router";
 
-import { formatMoney, STORE_CURRENCY } from "../lib/commerce";
+import OrderConfirmationCard from "../components/checkout/OrderConfirmationCard";
 
 import { useCart } from "../features/cart/useCart";
 
@@ -240,151 +240,16 @@ function LoadingConfirmation({ existingOrder }: { existingOrder: boolean }) {
 // 7. CONFIRMED ORDER
 // ============================================================
 
-function ConfirmedOrder({ order }: { order: OrderConfirmation }) {
-  const isPaid = order.paymentStatus === "paid";
-
-  const isRefunded = order.paymentStatus === "refunded";
-
-  const isCancelled = order.orderStatus === "cancelled";
-
-  const title = isRefunded
-    ? "Tu reembolso"
-    : isCancelled
-      ? "Tu pedido ha sido cancelado"
-      : isPaid
-        ? "¡Gracias por tu pedido!"
-        : "Tu pedido";
-
-  const description = isRefunded
-    ? "El importe de tu pedido ha sido reembolsado."
-    : isCancelled
-      ? "Tu pedido ha sido cancelado. Si tienes alguna pregunta, estamos aquí para ayudarte."
-      : isPaid
-        ? "Tu pedido está confirmado. Estamos deseando prepararlo para ti."
-        : "Se ha realizado un reembolso parcial del importe de tu pedido.";
-
-  const paymentLabel = isRefunded
-    ? "Reembolsado"
-    : isPaid
-      ? "Confirmado"
-      : "Reembolso parcial";
-
-  const showSuccessIcon = isPaid && !isCancelled;
-
+function ConfirmedOrder({
+  order,
+}: {
+  order: OrderConfirmation;
+}) {
   return (
-    <ConfirmationLayout>
-      <div
-        aria-hidden="true"
-        className={`mx-auto mt-8 flex size-20 items-center justify-center rounded-full ${
-          showSuccessIcon
-            ? "bg-[#C7D0C5] text-[#3A3531]"
-            : "bg-[#E8DDD6] text-[#756B65]"
-        }`}
-      >
-        {showSuccessIcon ? (
-          <svg
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="1.5"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-            className="size-10"
-          >
-            <path d="m5 12 4 4L19 6" />
-          </svg>
-        ) : (
-          <svg
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="1.5"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-            className="size-9"
-          >
-            <path d="M7 7h10" />
-
-            <path d="M7 12h10" />
-
-            <path d="M7 17h6" />
-
-            <rect x="3" y="3" width="18" height="18" rx="3" />
-          </svg>
-        )}
-      </div>
-
-      <h1 className="mt-7 text-3xl font-medium tracking-tight text-[#3A3531] sm:text-4xl">
-        {title}
-      </h1>
-
-      <p className="mx-auto mt-4 max-w-sm text-sm leading-7 text-[#756B65] sm:text-base">
-        {description}
-      </p>
-
-      {/* Order summary */}
-
-      <div className="mt-9 rounded-2xl border border-[#E8DDD6] bg-[#FAF5F2]/60 p-5 text-left sm:p-6">
-        <dl>
-          <div>
-            <dt className="text-xs font-medium uppercase tracking-wider text-[#756B65]">
-              Referencia del pedido
-            </dt>
-
-            <dd className="mt-2 break-all text-sm font-medium leading-6 text-[#3A3531]">
-              {order.orderId}
-            </dd>
-          </div>
-
-          <div className="mt-5 flex flex-wrap items-center justify-between gap-3 border-t border-[#E8DDD6] pt-5">
-            <dt className="text-sm font-medium text-[#3A3531]">
-              {isPaid ? "Total del pedido" : "Importe original"}
-            </dt>
-
-            <dd className="whitespace-nowrap text-xl font-semibold tabular-nums text-[#3A3531]">
-              {formatMoney(order.amount, STORE_CURRENCY)}
-            </dd>
-          </div>
-
-          <div className="mt-4 flex flex-wrap items-center justify-between gap-3">
-            <dt className="text-sm text-[#756B65]">Estado del pago</dt>
-
-            <dd
-              className={`flex items-center gap-2 text-sm font-medium ${
-                isPaid ? "text-[#52735B]" : "text-[#756B65]"
-              }`}
-            >
-              {isPaid && (
-                <svg
-                  aria-hidden="true"
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  strokeWidth="2"
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                  className="size-4"
-                >
-                  <path d="m5 12 4 4L19 6" />
-                </svg>
-              )}
-
-              {paymentLabel}
-            </dd>
-          </div>
-        </dl>
-      </div>
-
-      <div className="mt-8">
-        <ContinueShoppingLink />
-      </div>
-
-      <SupportLink />
-
-      <p className="mt-8 border-t border-[#E8DDD6] pt-6 text-xs leading-6 tracking-wide text-[#756B65]">
-        Gracias por confiar en SururHome.
-      </p>
-    </ConfirmationLayout>
+    <OrderConfirmationCard
+      key={order.orderId}
+      order={order}
+    />
   );
 }
 
