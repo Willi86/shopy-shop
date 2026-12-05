@@ -28,14 +28,16 @@ import { completeCheckoutAttempt } from "../services/checkoutAttemptService";
 
 const VERIFICATION_INTERVAL_MS = 2500;
 
-const MAX_VERIFICATION_ATTEMPTS = 24;
+const MAX_VERIFICATION_ATTEMPTS = 8;
+
+const MAX_VERIFICATION_DURATION_MS = 60_000;
 
 const REQUEST_TIMEOUT_MS = 30_000;
 
 const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-const SESSION_ID_PATTERN = /^cs_test_[a-zA-Z0-9]+$/;
+const SESSION_ID_PATTERN = /^cs_test_[a-zA-Z0-9_]+$/;
 
 // ============================================================
 // 2. TYPES
@@ -393,10 +395,13 @@ function ConfirmedOrder({ order }: { order: OrderConfirmation }) {
 function OrderNotice({
   status,
   orderId,
+  onRetry,
 }: {
   status: "pending" | "unavailable" | "unsuccessful";
 
   orderId?: string;
+
+  onRetry?: () => void;
 }) {
   const content = {
     pending: {
@@ -470,10 +475,27 @@ function OrderNotice({
           >
             Volver al carrito
           </Link>
+        ) : onRetry ? (
+          <button
+            type="button"
+            onClick={onRetry}
+            className="flex min-h-13 w-full items-center justify-center rounded-xl bg-[#3A3531] px-6 py-3.5 text-sm font-semibold text-white transition-colors hover:bg-[#514943] focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[#3A3531]"
+          >
+            Comprobar estado
+          </button>
         ) : (
           <ContinueShoppingLink />
         )}
       </div>
+
+      {onRetry && status !== "unsuccessful" && (
+        <Link
+          to="/products"
+          className="mt-4 inline-block text-sm text-[#756B65] underline underline-offset-4"
+        >
+          Seguir comprando
+        </Link>
+      )}
 
       <SupportLink />
     </ConfirmationLayout>
@@ -497,6 +519,9 @@ function OrderVerification({ source }: { source: ConfirmationSource }) {
     status: "loading",
   });
 
+  const [verificationRevision, setVerificationRevision] =
+    useState(0);
+
   const sourceType = source.type;
 
   const sourceId = source.id;
@@ -513,6 +538,8 @@ function OrderVerification({ source }: { source: ConfirmationSource }) {
     const controller = new AbortController();
 
     const { signal } = controller;
+
+    const verificationStartedAt = Date.now();
 
     let knownOrderId: string | undefined =
       sourceType === "order" ? sourceId : undefined;
@@ -646,16 +673,35 @@ function OrderVerification({ source }: { source: ConfirmationSource }) {
 
         let receivedPendingStatus = false;
 
-        for (let attempt = 0; attempt < MAX_VERIFICATION_ATTEMPTS; attempt++) {
+        for (
+          let attempt = 0;
+          attempt < MAX_VERIFICATION_ATTEMPTS &&
+          Date.now() - verificationStartedAt <
+            MAX_VERIFICATION_DURATION_MS;
+          attempt++
+        ) {
           if (signal.aborted) {
             return;
           }
 
           try {
+            const remainingTime =
+              MAX_VERIFICATION_DURATION_MS -
+              (Date.now() - verificationStartedAt);
+
+            if (remainingTime <= 0) {
+              break;
+            }
+
             const requestSignal = AbortSignal.any([
               signal,
 
-              AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+              AbortSignal.timeout(
+                Math.min(
+                  REQUEST_TIMEOUT_MS,
+                  remainingTime,
+                ),
+              ),
             ]);
 
             const payment = await getStripeCheckoutStatus(
@@ -739,11 +785,56 @@ function OrderVerification({ source }: { source: ConfirmationSource }) {
               payment.status === "refunded" ||
               payment.status === "partially_refunded"
             ) {
-              setState({
-                status: "unavailable",
+              let order: OrderConfirmation;
 
-                orderId: payment.orderId,
-              });
+              try {
+                order = await getOrderConfirmation(
+                  authorizedOrderId,
+                  signal,
+                );
+              } catch (error) {
+                if (
+                  !(error instanceof OrderConfirmationError) ||
+                  (
+                    error.statusCode !== 401 &&
+                    error.statusCode !== 403
+                  )
+                ) {
+                  throw error;
+                }
+
+                await createOrderAccess(
+                  authorizedOrderId,
+                  authorization.checkoutToken,
+                  signal,
+                );
+
+                order = await getOrderConfirmation(
+                  authorizedOrderId,
+                  signal,
+                );
+              }
+
+              if (signal.aborted) {
+                return;
+              }
+
+              if (
+                order.orderId !== authorizedOrderId ||
+                (
+                  order.paymentStatus !== "refunded" &&
+                  order.paymentStatus !== "partially_refunded"
+                )
+              ) {
+                throw new Error(
+                  "Refund confirmation mismatch",
+                );
+              }
+
+              await openConfirmation(
+                sessionId,
+                order,
+              );
 
               return;
             }
@@ -822,7 +913,11 @@ function OrderVerification({ source }: { source: ConfirmationSource }) {
     return () => {
       controller.abort();
     };
-  }, [sourceType, sourceId]);
+  }, [
+    sourceType,
+    sourceId,
+    verificationRevision,
+  ]);
 
   // ==========================================================
   // 10. RENDER CURRENT STATE
@@ -836,7 +931,25 @@ function OrderVerification({ source }: { source: ConfirmationSource }) {
     return <ConfirmedOrder order={state.order} />;
   }
 
-  return <OrderNotice status={state.status} orderId={state.orderId} />;
+  return (
+    <OrderNotice
+      status={state.status}
+      orderId={state.orderId}
+      onRetry={
+        state.status !== "unsuccessful"
+          ? () => {
+              setState({
+                status: "loading",
+              });
+
+              setVerificationRevision(
+                (current) => current + 1,
+              );
+            }
+          : undefined
+      }
+    />
+  );
 }
 
 // ============================================================
