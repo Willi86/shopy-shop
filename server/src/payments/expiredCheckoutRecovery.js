@@ -1,21 +1,25 @@
-import { createHash } from "node:crypto";
+import { createHash, timingSafeEqual } from "node:crypto";
 
 import { z } from "zod";
 
 import {
   currencySchema,
   moneySchema,
-  toStripeCurrency,
   toMinorUnits,
 } from "../commerce/commerceService.js";
 
+import {
+  createStripeExpirationService,
+  StripeExpirationError,
+} from "./stripeExpirationService.js";
+
+import { createPaymentReconciliationService } from "./paymentReconciliationService.js";
+
 // ============================================================
-// 1. CONFIGURATION
+// 1. VALIDATION
 // ============================================================
 
-const STRIPE_REQUEST_TIMEOUT_MS = 15_000;
-
-const recoveryInputSchema = z.object({
+const recoveryInputSchema = z.strictObject({
   orderId: z.uuid(),
 
   attemptId: z.uuid(),
@@ -32,40 +36,23 @@ const recoveryInputSchema = z.object({
   amount: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
 });
 
-const orderPaymentSchema = z.object({
+const orderSchema = z.object({
   id: z.uuid(),
 
   currency: currencySchema,
 
   total_price: moneySchema.refine((value) => value > 0),
+
+  checkout_token_hash: z.string().regex(/^[a-f0-9]{64}$/),
 });
 
-const cancellationResultSchema = z.discriminatedUnion("status", [
-  z.object({
-    status: z.literal("cancelled"),
+const attemptSchema = z.object({
+  cart_id: z.uuid(),
+});
 
-    orderId: z.uuid(),
-  }),
-
-  z.object({
-    status: z.literal("already_cancelled"),
-
-    orderId: z.uuid(),
-  }),
-
-  z.object({
-    status: z.enum([
-      "invalid_request",
-      "unauthorized",
-      "session_not_found",
-      "session_mismatch",
-      "payment_not_cancellable",
-      "session_not_expired",
-      "expiration_not_confirmed",
-      "invalid_order_state",
-    ]),
-  }),
-]);
+const cartSchema = z.object({
+  id: z.uuid(),
+});
 
 const replacementResultSchema = z.discriminatedUnion("status", [
   z.object({
@@ -94,71 +81,163 @@ const replacementResultSchema = z.discriminatedUnion("status", [
 // ============================================================
 
 export class ExpiredCheckoutRecoveryError extends Error {
-  constructor(code, message) {
+  constructor(code, message, retryable = false) {
     super(message);
 
     this.name = "ExpiredCheckoutRecoveryError";
 
     this.code = code;
+
+    this.retryable = retryable;
   }
 }
 
 // ============================================================
-// 3. CHECKOUT TOKEN HASH
+// 3. CHECKOUT TOKEN SECURITY
 // ============================================================
 
 function hashCheckoutToken(checkoutToken) {
   return createHash("sha256").update(checkoutToken, "utf8").digest("hex");
 }
 
+function hashesMatch(first, second) {
+  if (!/^[a-f0-9]{64}$/.test(first) || !/^[a-f0-9]{64}$/.test(second)) {
+    return false;
+  }
+
+  return timingSafeEqual(
+    Buffer.from(first, "hex"),
+
+    Buffer.from(second, "hex"),
+  );
+}
+
 // ============================================================
-// 4. LOAD AUTHORITATIVE ORDER PAYMENT DETAILS
+// 4. DATABASE LOOKUP HELPER
 // ============================================================
 
-async function getOrderPaymentDetails({ paymentDb, input }) {
+async function findRecord({ paymentDb, table, filters, fields, schema }) {
   const params = new URLSearchParams({
-    id: `eq.${input.orderId}`,
+    ...filters,
 
-    select: "id,currency,total_price",
+    select: fields.join(","),
 
     limit: "1",
   });
 
-  const response = await paymentDb(`/rest/v1/orders?${params}`);
+  const response = await paymentDb(`/rest/v1/${table}?${params}`);
 
-  const parsed = z.array(orderPaymentSchema).length(1).safeParse(response);
+  const records = z.array(schema).max(1).parse(response);
 
-  if (!parsed.success) {
+  return records[0] ?? null;
+}
+
+// ============================================================
+// 5. VERIFY ATTEMPT AND CART OWNERSHIP
+// ============================================================
+
+async function verifyAttemptOwnership({ paymentDb, input }) {
+  const attempt = await findRecord({
+    paymentDb,
+
+    table: "checkout_order_attempts",
+
+    filters: {
+      cart_user_id: `eq.${input.cartUserId}`,
+
+      attempt_id: `eq.${input.attemptId}`,
+
+      order_id: `eq.${input.orderId}`,
+    },
+
+    fields: ["cart_id"],
+
+    schema: attemptSchema,
+  });
+
+  if (!attempt) {
     throw new ExpiredCheckoutRecoveryError(
-      "ORDER_VERIFICATION_FAILED",
+      "RECOVERY_UNAUTHORIZED",
 
-      "Invalid stored order payment details",
+      "Invalid checkout attempt authorization",
     );
   }
 
-  const order = parsed.data[0];
+  const cart = await findRecord({
+    paymentDb,
 
-  if (order.id !== input.orderId) {
+    table: "carts",
+
+    filters: {
+      id: `eq.${attempt.cart_id}`,
+
+      user_id: `eq.${input.cartUserId}`,
+    },
+
+    fields: ["id"],
+
+    schema: cartSchema,
+  });
+
+  if (!cart || cart.id !== attempt.cart_id) {
     throw new ExpiredCheckoutRecoveryError(
-      "ORDER_VERIFICATION_FAILED",
+      "RECOVERY_UNAUTHORIZED",
 
-      "Stored order identity mismatch",
+      "Invalid cart authorization",
+    );
+  }
+}
+
+// ============================================================
+// 6. VERIFY ORIGINAL ORDER AUTHORIZATION
+// ============================================================
+
+async function verifyOrderAuthorization({ paymentDb, input, tokenHash }) {
+  const order = await findRecord({
+    paymentDb,
+
+    table: "orders",
+
+    filters: {
+      id: `eq.${input.orderId}`,
+    },
+
+    fields: ["id", "currency", "total_price", "checkout_token_hash"],
+
+    schema: orderSchema,
+  });
+
+  if (!order || order.id !== input.orderId) {
+    throw new ExpiredCheckoutRecoveryError(
+      "RECOVERY_UNAUTHORIZED",
+
+      "Invalid order authorization",
     );
   }
 
-  let currency;
+  if (
+    !hashesMatch(
+      order.checkout_token_hash,
+
+      tokenHash,
+    )
+  ) {
+    throw new ExpiredCheckoutRecoveryError(
+      "RECOVERY_UNAUTHORIZED",
+
+      "Invalid checkout token",
+    );
+  }
 
   let amount;
 
   try {
-    currency = toStripeCurrency(order.currency);
-
     amount = toMinorUnits(order.total_price);
   } catch {
     throw new ExpiredCheckoutRecoveryError(
       "ORDER_VERIFICATION_FAILED",
 
-      "Invalid stored order amount or currency",
+      "Invalid stored order amount",
     );
   }
 
@@ -169,188 +248,14 @@ async function getOrderPaymentDetails({ paymentDb, input }) {
       "Stored order amount mismatch",
     );
   }
-
-  return {
-    currency,
-
-    amount,
-  };
 }
 
 // ============================================================
-// 5. VERIFY STRIPE SESSION IDENTITY
-// ============================================================
-
-function verifySessionIdentity(session, input, payment) {
-  return (
-    session.id === input.sessionId &&
-    session.object === "checkout.session" &&
-    session.mode === "payment" &&
-    session.livemode === false &&
-    session.client_reference_id === input.orderId &&
-    session.metadata?.orderId === input.orderId &&
-    session.currency === payment.currency &&
-    session.amount_total === payment.amount
-  );
-}
-
-// ============================================================
-// 6. VERIFY TERMINAL PAYMENT STATE
-// ============================================================
-
-function isSafelyExpiredSession(session) {
-  return (
-    session.status === "expired" &&
-    session.payment_status === "unpaid" &&
-    session.payment_intent === null &&
-    session.url === null
-  );
-}
-
-// ============================================================
-// 7. VERIFY ORIGINAL ATTEMPT OWNERSHIP
-// ============================================================
-
-async function verifyAttemptOwnership({ paymentDb, input }) {
-  const params = new URLSearchParams({
-    cart_user_id: `eq.${input.cartUserId}`,
-
-    attempt_id: `eq.${input.attemptId}`,
-
-    order_id: `eq.${input.orderId}`,
-
-    select: "cart_id",
-
-    limit: "1",
-  });
-
-  const response = await paymentDb(
-    `/rest/v1/checkout_order_attempts?${params}`,
-  );
-
-  const attempts = z
-    .array(
-      z.object({
-        cart_id: z.uuid(),
-      }),
-    )
-    .length(1)
-    .safeParse(response);
-
-  if (!attempts.success) {
-    throw new ExpiredCheckoutRecoveryError(
-      "RECOVERY_UNAUTHORIZED",
-
-      "Invalid checkout attempt authorization",
-    );
-  }
-
-  const cartId = attempts.data[0].cart_id;
-
-  const cartParams = new URLSearchParams({
-    id: `eq.${cartId}`,
-
-    user_id: `eq.${input.cartUserId}`,
-
-    select: "id",
-
-    limit: "1",
-  });
-
-  const cartResponse = await paymentDb(`/rest/v1/carts?${cartParams}`);
-
-  const carts = z
-    .array(
-      z.object({
-        id: z.uuid(),
-      }),
-    )
-    .length(1)
-    .safeParse(cartResponse);
-
-  if (!carts.success || carts.data[0].id !== cartId) {
-    throw new ExpiredCheckoutRecoveryError(
-      "RECOVERY_UNAUTHORIZED",
-
-      "Invalid cart authorization",
-    );
-  }
-}
-
-// ============================================================
-// 8. CANCEL ORIGINAL EXPIRED ORDER
-// ============================================================
-
-async function cancelExpiredOrder({ paymentDb, input, tokenHash }) {
-  const databaseResult = await paymentDb(
-    "/rest/v1/rpc/cancel_expired_checkout_order",
-
-    {
-      method: "POST",
-
-      body: JSON.stringify({
-        p_order_id: input.orderId,
-
-        p_session_id: input.sessionId,
-
-        p_checkout_token_hash: tokenHash,
-      }),
-    },
-  );
-
-  const result = cancellationResultSchema.safeParse(databaseResult);
-
-  if (!result.success) {
-    throw new ExpiredCheckoutRecoveryError(
-      "INVALID_CANCELLATION_RESPONSE",
-
-      "Invalid checkout cancellation response",
-    );
-  }
-
-  const cancellation = result.data;
-
-  if (
-    cancellation.status === "cancelled" ||
-    cancellation.status === "already_cancelled"
-  ) {
-    if (cancellation.orderId !== input.orderId) {
-      throw new ExpiredCheckoutRecoveryError(
-        "ORDER_VERIFICATION_FAILED",
-
-        "Checkout cancellation order mismatch",
-      );
-    }
-
-    return {
-      status: "cancelled",
-
-      alreadyCancelled: cancellation.status === "already_cancelled",
-    };
-  }
-
-  if (
-    cancellation.status === "expiration_not_confirmed" ||
-    cancellation.status === "session_not_expired"
-  ) {
-    return {
-      status: "awaiting_expiration_confirmation",
-    };
-  }
-
-  throw new ExpiredCheckoutRecoveryError(
-    "CANCELLATION_REJECTED",
-
-    `Checkout cancellation rejected: ${cancellation.status}`,
-  );
-}
-
-// ============================================================
-// 9. REGISTER PERSISTENT REPLACEMENT ATTEMPT
+// 7. REGISTER PERSISTENT REPLACEMENT
 // ============================================================
 
 async function registerReplacementAttempt({ paymentDb, input, tokenHash }) {
-  const databaseResult = await paymentDb(
+  const response = await paymentDb(
     "/rest/v1/rpc/register_checkout_replacement",
 
     {
@@ -366,17 +271,27 @@ async function registerReplacementAttempt({ paymentDb, input, tokenHash }) {
     },
   );
 
-  const result = replacementResultSchema.safeParse(databaseResult);
+  const parsed = replacementResultSchema.safeParse(response);
 
-  if (!result.success) {
+  if (!parsed.success) {
     throw new ExpiredCheckoutRecoveryError(
       "INVALID_REPLACEMENT_RESPONSE",
 
       "Invalid replacement attempt response",
+
+      true,
     );
   }
 
-  const replacement = result.data;
+  const replacement = parsed.data;
+
+  if (replacement.status === "unauthorized") {
+    throw new ExpiredCheckoutRecoveryError(
+      "RECOVERY_UNAUTHORIZED",
+
+      "Checkout replacement is unauthorized",
+    );
+  }
 
   if (replacement.status !== "registered") {
     throw new ExpiredCheckoutRecoveryError(
@@ -401,7 +316,7 @@ async function registerReplacementAttempt({ paymentDb, input, tokenHash }) {
 }
 
 // ============================================================
-// 10. RECOVER EXPIRED CHECKOUT
+// 8. RECOVER PREVIOUS CHECKOUT
 // ============================================================
 
 export async function recoverExpiredCheckout({
@@ -415,20 +330,15 @@ export async function recoverExpiredCheckout({
   amount,
 }) {
   // ----------------------------------------------------------
-  // A. Validate recovery input
+  // A. Validate input
   // ----------------------------------------------------------
 
   const parsed = recoveryInputSchema.safeParse({
     orderId,
-
     attemptId,
-
     cartUserId,
-
     sessionId,
-
     checkoutToken,
-
     amount,
   });
 
@@ -450,8 +360,10 @@ export async function recoverExpiredCheckout({
     cartUserId: parsed.data.cartUserId.toLowerCase(),
   };
 
+  const tokenHash = hashCheckoutToken(input.checkoutToken);
+
   // ----------------------------------------------------------
-  // B. Verify original attempt and cart ownership
+  // B. Verify ownership before modifying Stripe
   // ----------------------------------------------------------
 
   await verifyAttemptOwnership({
@@ -460,57 +372,123 @@ export async function recoverExpiredCheckout({
     input,
   });
 
-  // ----------------------------------------------------------
-  // C. Load authoritative order currency and amount
-  // ----------------------------------------------------------
-
-  // All store orders must use EUR.
-  //
-  // The stored order remains authoritative for
-  // the original payment amount.
-  //
-  // Never trust a client-supplied payment amount
-  // without verifying it against the database.
-
-  const payment = await getOrderPaymentDetails({
+  await verifyOrderAuthorization({
     paymentDb,
 
     input,
+
+    tokenHash,
   });
 
   // ----------------------------------------------------------
-  // D. Retrieve authoritative Stripe session
+  // C. Initialize shared payment services
   // ----------------------------------------------------------
 
-  const session = await stripe.checkout.sessions.retrieve(
-    input.sessionId,
+  const expirationService = createStripeExpirationService({
+    stripe,
 
-    {},
+    paymentDb,
+  });
 
-    {
-      timeout: STRIPE_REQUEST_TIMEOUT_MS,
+  const reconciliationService = createPaymentReconciliationService({
+    stripe,
 
-      maxNetworkRetries: 0,
-    },
-  );
+    paymentDb,
+  });
 
   // ----------------------------------------------------------
-  // E. Verify session belongs to the original order
+  // D. Resolve previous Stripe session
   // ----------------------------------------------------------
 
-  if (!verifySessionIdentity(session, input, payment)) {
+  let expiration;
+
+  try {
+    expiration = await expirationService.reconcileExpiration({
+      orderId: input.orderId,
+
+      sessionId: input.sessionId,
+
+      expireOpenSession: true,
+    });
+  } catch (error) {
+    if (error instanceof StripeExpirationError) {
+      if (error.retryable) {
+        return {
+          status: "awaiting_expiration_confirmation",
+
+          orderId: input.orderId,
+        };
+      }
+
+      throw new ExpiredCheckoutRecoveryError(
+        "SESSION_VERIFICATION_FAILED",
+
+        "Previous payment session could not be verified",
+      );
+    }
+
+    throw error;
+  }
+
+  if (
+    expiration.orderId !== input.orderId ||
+    expiration.sessionId !== input.sessionId
+  ) {
     throw new ExpiredCheckoutRecoveryError(
       "SESSION_VERIFICATION_FAILED",
 
-      "Stripe session verification failed",
+      "Unexpected expiration response identity",
     );
   }
 
   // ----------------------------------------------------------
-  // F. Protect paid or potentially payable sessions
+  // E. Protect successful payments
   // ----------------------------------------------------------
 
-  if (!isSafelyExpiredSession(session)) {
+  if (expiration.status === "paid") {
+    const payment = await reconciliationService.reconcilePayment({
+      orderId: input.orderId,
+
+      sessionId: input.sessionId,
+    });
+
+    // Never register a replacement for a paid order.
+
+    return {
+      status: "not_recoverable",
+
+      orderId: input.orderId,
+
+      paymentStatus: payment.status,
+    };
+  }
+
+  if (
+    expiration.status === "refunded" ||
+    expiration.status === "partially_refunded"
+  ) {
+    return {
+      status: "not_recoverable",
+
+      orderId: input.orderId,
+
+      paymentStatus: expiration.status,
+    };
+  }
+
+  // ----------------------------------------------------------
+  // F. Protect unresolved payments
+  // ----------------------------------------------------------
+
+  if (expiration.status === "processing" || expiration.status === "open") {
+    return {
+      status: "awaiting_expiration_confirmation",
+
+      orderId: input.orderId,
+    };
+  }
+
+  if (expiration.status !== "expired") {
     return {
       status: "not_recoverable",
 
@@ -519,34 +497,15 @@ export async function recoverExpiredCheckout({
   }
 
   // ----------------------------------------------------------
-  // G. Hash checkout authorization
+  // G. Register one safe replacement
   // ----------------------------------------------------------
 
-  const tokenHash = hashCheckoutToken(input.checkoutToken);
-
-  // ----------------------------------------------------------
-  // H. Atomically cancel original expired order
-  // ----------------------------------------------------------
-
-  const cancellation = await cancelExpiredOrder({
-    paymentDb,
-
-    input,
-
-    tokenHash,
-  });
-
-  if (cancellation.status === "awaiting_expiration_confirmation") {
-    return {
-      status: "awaiting_expiration_confirmation",
-
-      orderId: input.orderId,
-    };
-  }
-
-  // ----------------------------------------------------------
-  // I. Register or reuse replacement attempt
-  // ----------------------------------------------------------
+  // The expiration service has already recorded
+  // terminal expiration and cancelled the original
+  // unpaid order in one database transaction.
+  //
+  // The replacement RPC independently verifies
+  // ownership, cancellation and expiration evidence.
 
   const replacement = await registerReplacementAttempt({
     paymentDb,
@@ -557,7 +516,7 @@ export async function recoverExpiredCheckout({
   });
 
   // ----------------------------------------------------------
-  // J. Return verified replacement information
+  // H. Preserve the existing recovery response contract
   // ----------------------------------------------------------
 
   return {
@@ -569,7 +528,7 @@ export async function recoverExpiredCheckout({
 
     replacementAttemptId: replacement.replacementAttemptId,
 
-    alreadyCancelled: cancellation.alreadyCancelled,
+    alreadyCancelled: expiration.alreadyCancelled === true,
 
     reusedReplacement: replacement.reused,
   };

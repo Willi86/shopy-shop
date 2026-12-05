@@ -29,6 +29,7 @@ import { createStripeWebhookRouter } from "./payments/stripeWebhookRoutes.js";
 import { createStripeCheckoutRouter } from "./payments/stripeCheckoutRoutes.js";
 import { createCheckoutRecoveryRouter } from "./payments/checkoutRecoveryRoutes.js";
 import { createStripeCheckoutStatusRouter } from "./payments/stripeCheckoutStatusRoutes.js";
+import { createPaymentReconciliationWorker } from "./payments/paymentReconciliationWorker.js";
 
 import { createOrderConfirmationRouter } from "./orders/orderConfirmationRoutes.js";
 import { startOrderConfirmationWorker } from "./emails/orderConfirmationWorker.js";
@@ -1289,13 +1290,36 @@ app.use((error, _req, res, next) => {
 export default app;
 
 if (!process.env.VERCEL) {
+  const reconciliationEnabled = z
+    .enum(["true", "false"])
+    .parse(
+      process.env.PAYMENT_RECONCILIATION_ENABLED ?? "false",
+    ) === "true";
+
+  const reconciliationWorker =
+    createPaymentReconciliationWorker({
+      stripe,
+      paymentDb,
+      intervalMs: 60_000,
+      batchSize: 10,
+      maxPages: 5,
+    });
+
   const server = app.listen(PORT, () => {
     console.log(`SururHome API running on http://localhost:${PORT}`);
 
-    const stopWorker = startOrderConfirmationWorker({
+    const stopEmailWorker = startOrderConfirmationWorker({
       paymentDb,
     });
 
-    server.once("close", stopWorker);
+    if (reconciliationEnabled) {
+      reconciliationWorker.start();
+    }
+
+    server.once("close", () => {
+      stopEmailWorker();
+
+      void reconciliationWorker.stop();
+    });
   });
 }

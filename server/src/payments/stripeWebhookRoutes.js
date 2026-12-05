@@ -2,9 +2,13 @@ import express, { Router } from "express";
 import { z } from "zod";
 
 import {
+  createPaymentReconciliationService,
+  PaymentReconciliationError,
+} from "./paymentReconciliationService.js";
+
+import {
   currencySchema,
   moneySchema,
-  STORE_CURRENCY,
   toStripeCurrency,
   toMinorUnits,
 } from "../commerce/commerceService.js";
@@ -15,29 +19,17 @@ import {
 
 const STRIPE_REQUEST_TIMEOUT_MS = 15_000;
 
-const paymentEvents = new Set([
+const PAYMENT_EVENTS = new Set([
   "checkout.session.completed",
   "checkout.session.async_payment_succeeded",
 ]);
 
-const lifecycleEvents = new Set([
+const LIFECYCLE_EVENTS = new Set([
   "checkout.session.expired",
   "checkout.session.async_payment_failed",
 ]);
 
-const successfulPaymentStatuses = new Set([
-  "paid",
-  "already_paid",
-  "duplicate_event",
-]);
-
-const successfulCartCompletionStatuses = new Set([
-  "completed",
-  "already_completed",
-  "no_snapshot",
-]);
-
-const successfulLifecycleStatuses = new Set([
+const SUCCESSFUL_LIFECYCLE_STATUSES = new Set([
   "expired",
   "failed",
   "ignored",
@@ -60,8 +52,6 @@ const sessionIdSchema = z
 
 const orderIdSchema = z.uuid();
 
-const stripeCurrencySchema = z.literal(toStripeCurrency(STORE_CURRENCY));
-
 const orderPaymentSchema = z.object({
   id: orderIdSchema,
 
@@ -70,14 +60,24 @@ const orderPaymentSchema = z.object({
   total_price: moneySchema.refine((value) => value > 0),
 });
 
+const storedSessionSchema = z.object({
+  order_id: orderIdSchema,
+
+  session_id: sessionIdSchema,
+
+  status: z.string(),
+});
+
 // ============================================================
-// 3. STRIPE ORDER VALIDATION
+// 3. STRIPE EVENT VALIDATION
 // ============================================================
 
 function getOrderId(session) {
-  const metadataOrderId = orderIdSchema.safeParse(session.metadata?.orderId);
+  const metadataOrderId = orderIdSchema.safeParse(session?.metadata?.orderId);
 
-  const referenceOrderId = orderIdSchema.safeParse(session.client_reference_id);
+  const referenceOrderId = orderIdSchema.safeParse(
+    session?.client_reference_id,
+  );
 
   if (
     !metadataOrderId.success ||
@@ -90,35 +90,20 @@ function getOrderId(session) {
   return metadataOrderId.data;
 }
 
-function validateSession(session, expectedSessionId) {
-  if (
-    session.object !== "checkout.session" ||
-    session.id !== expectedSessionId ||
-    session.mode !== "payment" ||
-    session.livemode !== false
-  ) {
-    throw new Error("Invalid Stripe Checkout session");
-  }
-
-  if (!stripeCurrencySchema.safeParse(session.currency).success) {
-    throw new Error("Unsupported Stripe payment currency");
-  }
-
-  if (
-    !Number.isSafeInteger(session.amount_total) ||
-    session.amount_total <= 0
-  ) {
-    throw new Error("Invalid Stripe payment amount");
-  }
-
-  return getOrderId(session);
+function isValidEventSession(session) {
+  return (
+    session?.object === "checkout.session" &&
+    session.livemode === false &&
+    session.mode === "payment" &&
+    sessionIdSchema.safeParse(session.id).success
+  );
 }
 
 // ============================================================
-// 4. AUTHORITATIVE ORDER PAYMENT VALIDATION
+// 4. DATABASE LOOKUPS FOR LIFECYCLE EVENTS
 // ============================================================
 
-async function validateOrderPayment({ paymentDb, orderId, session }) {
+async function findOrder(paymentDb, orderId) {
   const params = new URLSearchParams({
     id: `eq.${orderId}`,
 
@@ -137,99 +122,95 @@ async function validateOrderPayment({ paymentDb, orderId, session }) {
     throw new Error("Stripe order identity mismatch");
   }
 
+  return order;
+}
+
+async function findStoredSession(paymentDb, orderId) {
+  const params = new URLSearchParams({
+    order_id: `eq.${orderId}`,
+
+    select: "order_id,session_id,status",
+
+    limit: "1",
+  });
+
+  const response = await paymentDb(
+    `/rest/v1/stripe_checkout_sessions?${params}`,
+  );
+
+  const sessions = z.array(storedSessionSchema).length(1).parse(response);
+
+  const session = sessions[0];
+
+  if (session.order_id !== orderId) {
+    throw new Error("Stored Stripe session ownership mismatch");
+  }
+
+  return session;
+}
+
+// ============================================================
+// 5. AUTHORITATIVE LIFECYCLE VERIFICATION
+// ============================================================
+
+async function verifyLifecycleSession({
+  stripe,
+  paymentDb,
+  orderId,
+  sessionId,
+}) {
+  const [order, storedSession] = await Promise.all([
+    findOrder(paymentDb, orderId),
+
+    findStoredSession(paymentDb, orderId),
+  ]);
+
+  if (storedSession.session_id !== sessionId) {
+    throw new Error("Stripe session ownership mismatch");
+  }
+
+  const session = await stripe.checkout.sessions.retrieve(
+    sessionId,
+
+    {},
+
+    {
+      timeout: STRIPE_REQUEST_TIMEOUT_MS,
+
+      maxNetworkRetries: 0,
+    },
+  );
+
+  if (
+    !isValidEventSession(session) ||
+    session.id !== sessionId ||
+    getOrderId(session) !== orderId
+  ) {
+    throw new Error("Stripe lifecycle session verification failed");
+  }
+
   const expectedCurrency = toStripeCurrency(order.currency);
 
   const expectedAmount = toMinorUnits(order.total_price);
 
-  if (expectedAmount <= 0) {
-    throw new Error("Invalid stored order amount");
+  if (
+    session.currency !== expectedCurrency ||
+    !Number.isSafeInteger(session.amount_total) ||
+    session.amount_total <= 0 ||
+    session.amount_total !== expectedAmount
+  ) {
+    throw new Error("Stripe lifecycle payment details mismatch");
   }
 
-  if (session.currency !== expectedCurrency) {
-    throw new Error("Stripe payment currency mismatch");
-  }
-
-  if (session.amount_total !== expectedAmount) {
-    throw new Error("Stripe payment amount mismatch");
-  }
-
-  return {
-    currency: expectedCurrency,
-
-    amount: expectedAmount,
-  };
+  return session;
 }
 
 // ============================================================
-// 5. ATOMIC PAYMENT PROCESSING
-// ============================================================
-
-async function processPaidSession({ paymentDb, event, session, orderId }) {
-  // The database independently validates the
-  // amount, currency, session ownership and
-  // payment state while holding the order lock.
-
-  return paymentDb(
-    "/rest/v1/rpc/process_stripe_payment_event",
-
-    {
-      method: "POST",
-
-      body: JSON.stringify({
-        p_event_id: event.id,
-
-        p_event_type: event.type,
-
-        p_order_id: orderId,
-
-        p_session_id: session.id,
-
-        p_livemode: event.livemode,
-
-        p_amount_total: session.amount_total,
-
-        p_currency: session.currency,
-      }),
-    },
-  );
-}
-
-// ============================================================
-// 6. SAFE CART COMPLETION
-// ============================================================
-
-async function completeCheckoutCart({ paymentDb, orderId }) {
-  const result = await paymentDb(
-    "/rest/v1/rpc/complete_checkout_cart",
-
-    {
-      method: "POST",
-
-      body: JSON.stringify({
-        p_order_id: orderId,
-      }),
-    },
-  );
-
-  if (!successfulCartCompletionStatuses.has(result?.status)) {
-    console.error("Checkout cart completion rejected", {
-      orderId,
-
-      status: result?.status ?? "unknown",
-    });
-
-    throw new Error("Unexpected checkout cart completion result");
-  }
-
-  return result;
-}
-
-// ============================================================
-// 7. SESSION LIFECYCLE PROCESSING
+// 6. ATOMIC LIFECYCLE PROCESSING
 // ============================================================
 
 async function processLifecycleEvent({ paymentDb, event, session, orderId }) {
-  return paymentDb(
+  const result = await paymentDb(
     "/rest/v1/rpc/process_stripe_session_event",
 
     {
@@ -248,10 +229,210 @@ async function processLifecycleEvent({ paymentDb, event, session, orderId }) {
       }),
     },
   );
+
+  if (!SUCCESSFUL_LIFECYCLE_STATUSES.has(result?.status)) {
+    throw new Error("Unexpected Stripe lifecycle processing result");
+  }
+
+  return result;
 }
 
 // ============================================================
-// 8. STRIPE WEBHOOK ROUTER
+// 7. SUCCESSFUL PAYMENT EVENT HANDLING
+// ============================================================
+
+async function handlePaymentEvent({
+  paymentReconciliation,
+  event,
+  eventSession,
+  orderId,
+  res,
+}) {
+  const reconciliation = await paymentReconciliation.reconcilePayment({
+    orderId,
+
+    sessionId: eventSession.id,
+
+    event,
+  });
+
+  // A delayed payment method may complete checkout
+  // before the payment itself has been confirmed.
+
+  if (
+    event.type === "checkout.session.completed" &&
+    reconciliation.status === "processing"
+  ) {
+    return res.status(200).json({
+      received: true,
+
+      ignored: "Payment awaiting confirmation",
+    });
+  }
+
+  // Never overwrite an existing refund because of
+  // a delayed or repeated payment event.
+
+  if (
+    reconciliation.status === "refunded" ||
+    reconciliation.status === "partially_refunded"
+  ) {
+    return res.status(200).json({
+      received: true,
+
+      ignored: "Payment already refunded",
+    });
+  }
+
+  if (reconciliation.status !== "paid") {
+    throw new Error("Stripe payment has not reached a confirmed state");
+  }
+
+  console.log("Stripe payment event processed", {
+    eventId: event.id,
+
+    orderId,
+
+    currency: reconciliation.currency,
+
+    status: reconciliation.paymentResult?.status,
+
+    cartStatus: reconciliation.cartResult?.status,
+
+    removedItems: reconciliation.cartResult?.removedItems ?? null,
+  });
+
+  return res.status(200).json({
+    received: true,
+
+    result: reconciliation.paymentResult,
+
+    cartCompletion: reconciliation.cartResult,
+  });
+}
+
+// ============================================================
+// 8. EXPIRED AND FAILED PAYMENT HANDLING
+// ============================================================
+
+async function handleLifecycleEvent({
+  stripe,
+  paymentDb,
+  paymentReconciliation,
+  event,
+  eventSession,
+  orderId,
+  res,
+}) {
+  const session = await verifyLifecycleSession({
+    stripe,
+
+    paymentDb,
+
+    orderId,
+
+    sessionId: eventSession.id,
+  });
+
+  // A delayed lifecycle event must never downgrade
+  // an already successful payment.
+  //
+  // If Stripe confirms payment, use the shared
+  // reconciliation service instead.
+
+  if (session.payment_status === "paid") {
+    const reconciliation = await paymentReconciliation.reconcilePayment({
+      orderId,
+
+      sessionId: session.id,
+    });
+
+    if (
+      reconciliation.status !== "paid" &&
+      reconciliation.status !== "refunded" &&
+      reconciliation.status !== "partially_refunded"
+    ) {
+      throw new Error("Paid session reconciliation incomplete");
+    }
+
+    return res.status(200).json({
+      received: true,
+
+      ignored: "Session already paid",
+    });
+  }
+
+  if (
+    event.type === "checkout.session.expired" &&
+    session.status !== "expired"
+  ) {
+    throw new Error("Stripe session expiration not confirmed");
+  }
+
+  if (
+    event.type === "checkout.session.async_payment_failed" &&
+    (session.status !== "complete" || session.payment_status !== "unpaid")
+  ) {
+    throw new Error("Stripe asynchronous failure not confirmed");
+  }
+
+  const result = await processLifecycleEvent({
+    paymentDb,
+
+    event,
+
+    session,
+
+    orderId,
+  });
+
+  console.log("Stripe lifecycle event processed", {
+    eventId: event.id,
+
+    orderId,
+
+    eventType: event.type,
+
+    status: result.status,
+  });
+
+  return res.status(200).json({
+    received: true,
+
+    result,
+  });
+}
+
+// ============================================================
+// 9. WEBHOOK ERROR HANDLING
+// ============================================================
+
+function handleWebhookError({ error, event, orderId, res }) {
+  // Never log raw webhook bodies, signatures,
+  // customer details, tokens or secrets.
+
+  console.error("Stripe webhook processing failed", {
+    eventId: event.id,
+
+    eventType: event.type,
+
+    orderId,
+
+    errorType: error instanceof Error ? error.name : "UnknownError",
+
+    code: error instanceof PaymentReconciliationError ? error.code : null,
+  });
+
+  // Do not acknowledge an unsuccessful operation.
+  // Stripe can retry webhook delivery.
+
+  return res.status(500).json({
+    error: "Could not process Stripe webhook",
+  });
+}
+
+// ============================================================
+// 10. STRIPE WEBHOOK ROUTER
 // ============================================================
 
 export function createStripeWebhookRouter({
@@ -259,11 +440,20 @@ export function createStripeWebhookRouter({
   paymentDb,
   webhookSecret,
 }) {
-  if (!webhookSecret?.startsWith("whsec_")) {
+  if (
+    typeof webhookSecret !== "string" ||
+    !webhookSecret.startsWith("whsec_")
+  ) {
     throw new Error("Invalid Stripe webhook configuration");
   }
 
   const router = Router();
+
+  const paymentReconciliation = createPaymentReconciliationService({
+    stripe,
+
+    paymentDb,
+  });
 
   router.post(
     "/stripe/webhook",
@@ -275,7 +465,7 @@ export function createStripeWebhookRouter({
     }),
 
     async (req, res) => {
-      res.set("Cache-Control", "no-store");
+      res.setHeader("Cache-Control", "no-store");
 
       const signature = req.get("stripe-signature");
 
@@ -285,11 +475,11 @@ export function createStripeWebhookRouter({
         });
       }
 
-      let event;
+      // ======================================================
+      // A. VERIFY STRIPE SIGNATURE
+      // ======================================================
 
-      // ======================================================
-      // 9. VERIFY STRIPE SIGNATURE
-      // ======================================================
+      let event;
 
       try {
         event = stripe.webhooks.constructEvent(
@@ -308,7 +498,7 @@ export function createStripeWebhookRouter({
       }
 
       // ======================================================
-      // 10. VALIDATE EVENT ENVIRONMENT AND IDENTITY
+      // B. VALIDATE EVENT ENVIRONMENT
       // ======================================================
 
       if (
@@ -320,269 +510,89 @@ export function createStripeWebhookRouter({
         });
       }
 
-      const isPaymentEvent = paymentEvents.has(event.type);
+      const isPaymentEvent = PAYMENT_EVENTS.has(event.type);
 
-      const isLifecycleEvent = lifecycleEvents.has(event.type);
+      const isLifecycleEvent = LIFECYCLE_EVENTS.has(event.type);
+
+      // Ignore events unrelated to checkout.
 
       if (!isPaymentEvent && !isLifecycleEvent) {
-        return res.json({
+        return res.status(200).json({
           received: true,
 
           ignored: event.type,
         });
       }
 
+      // ======================================================
+      // C. VALIDATE EVENT SESSION
+      // ======================================================
+
       const eventSession = event.data?.object;
 
-      if (
-        eventSession?.object !== "checkout.session" ||
-        eventSession.livemode !== false ||
-        eventSession.mode !== "payment" ||
-        !sessionIdSchema.safeParse(eventSession.id).success
-      ) {
+      if (!isValidEventSession(eventSession)) {
         return res.status(400).json({
           error: "Invalid Stripe Checkout event",
         });
       }
 
+      let orderId;
+
+      try {
+        orderId = getOrderId(eventSession);
+      } catch {
+        return res.status(400).json({
+          error: "Invalid Stripe order reference",
+        });
+      }
+
       try {
         // ====================================================
-        // 11. RETRIEVE CURRENT SESSION FROM STRIPE
-        // ====================================================
-
-        const session = await stripe.checkout.sessions.retrieve(
-          eventSession.id,
-
-          {},
-
-          {
-            timeout: STRIPE_REQUEST_TIMEOUT_MS,
-
-            maxNetworkRetries: 0,
-          },
-        );
-
-        const orderId = validateSession(
-          session,
-
-          eventSession.id,
-        );
-
-        const eventOrderId = getOrderId(eventSession);
-
-        if (eventOrderId !== orderId) {
-          throw new Error("Stripe event order reference mismatch");
-        }
-
-        // ====================================================
-        // 12. VALIDATE ORDER CURRENCY AND AMOUNT
-        // ====================================================
-
-        // SururHome accepts payments in EUR only.
-        //
-        // The stored order remains authoritative
-        // for the original payment amount.
-        //
-        // Stripe must match both the stored
-        // currency and the exact amount in cents.
-
-        const payment = await validateOrderPayment({
-          paymentDb,
-
-          orderId,
-
-          session,
-        });
-
-        // ====================================================
-        // 13. PROCESS SUCCESSFUL PAYMENTS
+        // D. PROCESS SUCCESSFUL PAYMENTS
         // ====================================================
 
         if (isPaymentEvent) {
-          if (
-            session.status !== "complete" ||
-            session.payment_status !== "paid"
-          ) {
-            if (
-              event.type === "checkout.session.completed" &&
-              session.status === "complete" &&
-              session.payment_status === "unpaid"
-            ) {
-              return res.json({
-                received: true,
-
-                ignored: "Payment awaiting confirmation",
-              });
-            }
-
-            throw new Error("Stripe payment has not reached a confirmed state");
-          }
-
-          // --------------------------------------------------
-          // A. Confirm payment, deduct stock and queue email.
-          //
-          // This database operation is atomic
-          // and idempotent.
-          // --------------------------------------------------
-
-          const result = await processPaidSession({
-            paymentDb,
+          return await handlePaymentEvent({
+            paymentReconciliation,
 
             event,
 
-            session,
-
-            orderId,
-          });
-
-          if (result?.status === "requires_reconciliation") {
-            console.error("Stripe payment requires reconciliation", {
-              eventId: event.id,
-
-              orderId,
-
-              sessionId: session.id,
-
-              currency: payment.currency,
-            });
-
-            return res.status(500).json({
-              error: "Payment requires reconciliation",
-            });
-          }
-
-          if (!successfulPaymentStatuses.has(result?.status)) {
-            throw new Error("Unexpected payment processing result");
-          }
-
-          // --------------------------------------------------
-          // B. Complete original checkout cart snapshot.
-          //
-          // Runs for:
-          // - paid
-          // - already_paid
-          // - duplicate_event
-          //
-          // Never delete the entire customer cart.
-          //
-          // Only items matching the original
-          // identity, quantity and revision
-          // are removed.
-          //
-          // A failed operation returns HTTP 500,
-          // allowing Stripe to retry safely.
-          // --------------------------------------------------
-
-          const cartCompletion = await completeCheckoutCart({
-            paymentDb,
-
-            orderId,
-          });
-
-          console.log("Stripe payment event processed", {
-            eventId: event.id,
+            eventSession,
 
             orderId,
 
-            currency: payment.currency,
-
-            status: result.status,
-
-            cartStatus: cartCompletion.status,
-
-            removedItems: cartCompletion.removedItems ?? null,
-          });
-
-          // --------------------------------------------------
-          // C. Acknowledge successful webhook processing.
-          // --------------------------------------------------
-
-          return res.json({
-            received: true,
-
-            result,
-
-            cartCompletion,
+            res,
           });
         }
 
         // ====================================================
-        // 14. PROTECT PAID SESSIONS FROM DELAYED EVENTS
+        // E. PROCESS FAILED OR EXPIRED PAYMENTS
         // ====================================================
 
-        if (session.payment_status === "paid") {
-          return res.json({
-            received: true,
+        return await handleLifecycleEvent({
+          stripe,
 
-            ignored: "Session already paid",
-          });
-        }
-
-        // ====================================================
-        // 15. VALIDATE SESSION LIFECYCLE STATE
-        // ====================================================
-
-        if (
-          event.type === "checkout.session.expired" &&
-          session.status !== "expired"
-        ) {
-          throw new Error("Stripe session expiration not confirmed");
-        }
-
-        if (
-          event.type === "checkout.session.async_payment_failed" &&
-          (session.status !== "complete" || session.payment_status !== "unpaid")
-        ) {
-          throw new Error("Stripe asynchronous failure state not confirmed");
-        }
-
-        // ====================================================
-        // 16. PROCESS EXPIRED OR FAILED SESSION
-        // ====================================================
-
-        const result = await processLifecycleEvent({
           paymentDb,
+
+          paymentReconciliation,
 
           event,
 
-          session,
-
-          orderId,
-        });
-
-        if (!successfulLifecycleStatuses.has(result?.status)) {
-          throw new Error("Unexpected session lifecycle result");
-        }
-
-        console.log("Stripe session event processed", {
-          eventId: event.id,
+          eventSession,
 
           orderId,
 
-          currency: payment.currency,
-
-          status: result.status,
-        });
-
-        return res.json({
-          received: true,
-
-          result,
+          res,
         });
       } catch (error) {
-        // Never log raw webhook bodies,
-        // signatures, access tokens or secrets.
+        return handleWebhookError({
+          error,
 
-        console.error("Stripe webhook processing failed", {
-          eventId: event.id,
+          event,
 
-          eventType: event.type,
+          orderId,
 
-          errorType: error instanceof Error ? error.name : "UnknownError",
-        });
-
-        return res.status(500).json({
-          error: "Could not process Stripe webhook",
+          res,
         });
       }
     },

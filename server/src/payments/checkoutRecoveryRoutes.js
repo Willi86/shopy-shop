@@ -3,7 +3,10 @@ import { z } from "zod";
 
 import { requireCartUser } from "../../auth/cartAuth.js";
 
-import { createRecoverableCheckoutToken } from "./checkoutToken.js";
+import {
+  createRecoverableCheckoutToken,
+  verifyCheckoutToken,
+} from "./checkoutToken.js";
 
 import {
   recoverExpiredCheckout,
@@ -11,9 +14,33 @@ import {
 } from "./expiredCheckoutRecovery.js";
 
 import {
+  recoverFailedCheckout,
+  FailedCheckoutRecoveryError,
+} from "./failedCheckoutRecovery.js";
+
+import {
+  createPaymentReconciliationService,
+  PaymentReconciliationError,
+} from "./paymentReconciliationService.js";
+
+import {
+  findStoredStripeSession,
+  recoverMissingStripeSession,
+  StripeCheckoutSessionError,
+} from "./stripeCheckoutSessionService.js";
+
+import { StripeReservationError } from "./stripeCheckoutReservation.js";
+
+import {
+  retireUncreatedCheckoutAttempt,
+  CheckoutAttemptRetirementError,
+} from "./checkoutAttemptRetirementService.js";
+
+import {
   currencySchema,
   moneySchema,
   toMinorUnits,
+  toStripeCurrency,
 } from "../commerce/commerceService.js";
 
 // ============================================================
@@ -32,6 +59,12 @@ const attemptSchema = z.object({
   request_hash: z.string().regex(/^[a-f0-9]{64}$/),
 });
 
+const cartSchema = z.object({
+  id: z.uuid(),
+
+  user_id: z.uuid(),
+});
+
 const orderSchema = z.object({
   id: z.uuid(),
 
@@ -42,6 +75,8 @@ const orderSchema = z.object({
   customer_id: z.uuid().nullable(),
 
   checkout_token_hash: z.string().regex(/^[a-f0-9]{64}$/),
+
+  checkout_token_expires_at: z.string().nullable(),
 
   payment_status: z.enum([
     "pending",
@@ -58,13 +93,7 @@ const orderSchema = z.object({
   paid_at: z.string().nullable(),
 });
 
-const sessionSchema = z.object({
-  session_id: z.string().regex(/^cs_test_[a-zA-Z0-9]+$/),
-
-  order_id: z.uuid(),
-
-  status: z.enum(["open", "complete", "expired", "failed"]),
-});
+const refundedStatuses = new Set(["refunded", "partially_refunded"]);
 
 // ============================================================
 // 2. RESPONSE SECURITY
@@ -125,7 +154,31 @@ async function findCheckoutAttempt({ paymentDb, attemptId, cartUserId }) {
 }
 
 // ============================================================
-// 5. ORIGINAL ORDER
+// 5. CART OWNERSHIP
+// ============================================================
+
+async function verifyCartOwnership({ paymentDb, cartId, cartUserId }) {
+  const cart = await findDatabaseRecord({
+    paymentDb,
+
+    table: "carts",
+
+    filters: {
+      id: `eq.${cartId}`,
+
+      user_id: `eq.${cartUserId}`,
+    },
+
+    fields: ["id", "user_id"],
+
+    schema: cartSchema,
+  });
+
+  return cart !== null && cart.id === cartId && cart.user_id === cartUserId;
+}
+
+// ============================================================
+// 6. ORIGINAL ORDER
 // ============================================================
 
 async function findOrder(paymentDb, orderId) {
@@ -144,6 +197,7 @@ async function findOrder(paymentDb, orderId) {
       "currency",
       "customer_id",
       "checkout_token_hash",
+      "checkout_token_expires_at",
       "payment_status",
       "order_status",
       "stock_deducted",
@@ -161,34 +215,73 @@ async function findOrder(paymentDb, orderId) {
 }
 
 // ============================================================
-// 6. ORIGINAL STRIPE SESSION
+// 7. ORDER STATE VERIFICATION
 // ============================================================
 
-async function findStripeSession(paymentDb, orderId) {
-  return findDatabaseRecord({
-    paymentDb,
+function isUnpaidOrder(order) {
+  return (
+    order?.payment_status === "pending" &&
+    order.stock_deducted === false &&
+    order.paid_at === null
+  );
+}
 
-    table: "stripe_checkout_sessions",
+function isActiveUnpaidOrder(order) {
+  return isUnpaidOrder(order) && order.order_status === "active";
+}
 
-    filters: {
-      order_id: `eq.${orderId}`,
-    },
+function hasValidCheckoutAuthorization({ order, customerId, authorization }) {
+  return (
+    order !== null &&
+    order.customer_id === customerId &&
+    authorization.tokenHash === order.checkout_token_hash &&
+    verifyCheckoutToken({
+      token: authorization.token,
 
-    fields: ["session_id", "order_id", "status"],
+      tokenHash: order.checkout_token_hash,
 
-    schema: sessionSchema,
-  });
+      expiresAt: order.checkout_token_expires_at,
+    })
+  );
 }
 
 // ============================================================
-// 7. AUTHORIZATION RESPONSES
+// 8. STANDARD API RESPONSES
 // ============================================================
+
+function respondRetired({
+  res,
+  attemptId,
+  replacementAttemptId,
+}) {
+  return res.status(200).json({
+    status: "retired",
+
+    originalAttemptId: attemptId,
+
+    replacementAttemptId,
+  });
+}
+
+function respondRetirementPending(res, attemptId) {
+  res.setHeader("Retry-After", "3");
+
+  return res.status(503).json({
+    code: "CHECKOUT_RECOVERY_PENDING",
+
+    status: "processing",
+
+    originalAttemptId: attemptId,
+
+    error: "Estamos comprobando tu pedido.",
+  });
+}
 
 function respondUnauthorized(res) {
   return res.status(403).json({
     code: "RECOVERY_UNAUTHORIZED",
 
-    error: "Invalid checkout authorization",
+    error: "No hemos podido verificar tu pedido.",
   });
 }
 
@@ -196,12 +289,465 @@ function respondUnavailable(res) {
   return res.status(409).json({
     code: "CHECKOUT_NOT_RECOVERABLE",
 
-    error: "Checkout is not available for recovery",
+    error: "No hemos podido actualizar tu pedido.",
+  });
+}
+
+function respondPending(res, orderId, attemptId) {
+  res.setHeader("Retry-After", "3");
+
+  return res.status(503).json({
+    code: "CHECKOUT_RECOVERY_PENDING",
+
+    status: "processing",
+
+    originalOrderId: orderId,
+
+    originalAttemptId: attemptId,
+
+    error: "Estamos comprobando tu pedido.",
+  });
+}
+
+function respondPaid({ res, orderId, attemptId, sessionId, checkoutToken }) {
+  return res.status(200).json({
+    status: "paid",
+
+    originalOrderId: orderId,
+
+    originalAttemptId: attemptId,
+
+    sessionId,
+
+    checkoutToken,
+  });
+}
+
+function respondRefunded({ res, orderId, attemptId, paymentStatus }) {
+  return res.status(200).json({
+    status: paymentStatus,
+
+    originalOrderId: orderId,
+
+    originalAttemptId: attemptId,
+  });
+}
+
+function respondMissingSession(res, orderId, attemptId) {
+  return res.status(409).json({
+    code: "CHECKOUT_SESSION_UNRESOLVED",
+
+    status: "session_unresolved",
+
+    originalOrderId: orderId,
+
+    originalAttemptId: attemptId,
+
+    error: "Estamos comprobando tu pedido anterior.",
+  });
+}
+
+function respondFailedPayment(res, orderId, attemptId) {
+  return res.status(409).json({
+    code: "CHECKOUT_PAYMENT_FAILED",
+
+    status: "failed",
+
+    originalOrderId: orderId,
+
+    originalAttemptId: attemptId,
+
+    error: "No se ha podido completar el pago.",
+  });
+}
+
+function respondRecovered({ res, orderId, attemptId, replacementAttemptId }) {
+  return res.status(200).json({
+    status: "recovered",
+
+    originalOrderId: orderId,
+
+    originalAttemptId: attemptId,
+
+    replacementAttemptId,
   });
 }
 
 // ============================================================
-// 8. RECOVERY ROUTER
+// 9. RECOVERY AUTHORIZATION REVALIDATION
+// ============================================================
+
+function createRecoveryAvailabilityAssertion({
+  paymentDb,
+  orderId,
+  attemptId,
+  cartId,
+  cartUserId,
+  customerId,
+  authorization,
+  amount,
+  currency,
+}) {
+  return async function assertOrderAvailable() {
+    // Revalidate the original checkout attempt.
+
+    const currentAttempt = await findCheckoutAttempt({
+      paymentDb,
+
+      attemptId,
+
+      cartUserId,
+    });
+
+    if (
+      !currentAttempt ||
+      currentAttempt.order_id !== orderId ||
+      currentAttempt.cart_id !== cartId
+    ) {
+      throw new StripeCheckoutSessionError(
+        "Checkout attempt authorization failed",
+        "RECOVERY_UNAUTHORIZED",
+      );
+    }
+
+    // Revalidate current cart ownership.
+
+    const ownsCart = await verifyCartOwnership({
+      paymentDb,
+
+      cartId,
+
+      cartUserId,
+    });
+
+    if (!ownsCart) {
+      throw new StripeCheckoutSessionError(
+        "Cart ownership verification failed",
+        "RECOVERY_UNAUTHORIZED",
+      );
+    }
+
+    // Retrieve the latest order state.
+
+    const currentOrder = await findOrder(paymentDb, orderId);
+
+    if (
+      !hasValidCheckoutAuthorization({
+        order: currentOrder,
+
+        customerId,
+
+        authorization,
+      })
+    ) {
+      throw new StripeCheckoutSessionError(
+        "Checkout authorization verification failed",
+        "RECOVERY_UNAUTHORIZED",
+      );
+    }
+
+    if (!isActiveUnpaidOrder(currentOrder)) {
+      throw new StripeCheckoutSessionError(
+        "Order is not available for payment",
+        "ORDER_NOT_AVAILABLE",
+      );
+    }
+
+    if (
+      toMinorUnits(currentOrder.total_price) !== amount ||
+      toStripeCurrency(currentOrder.currency) !== currency
+    ) {
+      throw new StripeCheckoutSessionError(
+        "Order payment information has changed",
+        "ORDER_PAYMENT_INFORMATION_CHANGED",
+      );
+    }
+  };
+}
+
+// ============================================================
+// 10. SAFE UNRESERVED ORDER CANCELLATION
+// ============================================================
+//
+// Migration 025_17:
+//
+// Locks the original order and verifies that neither a
+// Stripe session nor a Stripe reservation exists.
+//
+// The database is the final authority for cancellation.
+//
+// ============================================================
+
+async function cancelUnreservedOrder({
+  paymentDb,
+  orderId,
+  checkoutTokenHash,
+}) {
+  const result = await paymentDb(
+    "/rest/v1/rpc/cancel_unreserved_checkout_order",
+    {
+      method: "POST",
+
+      body: JSON.stringify({
+        p_order_id: orderId,
+
+        p_checkout_token_hash: checkoutTokenHash,
+      }),
+    },
+  );
+
+  if (!result || typeof result.status !== "string") {
+    throw new Error("Invalid unreserved cancellation response");
+  }
+
+  if (result.status === "cancelled" || result.status === "already_cancelled") {
+    if (result.orderId !== orderId) {
+      throw new Error("Unreserved cancellation identity mismatch");
+    }
+  }
+
+  return result;
+}
+
+// ============================================================
+// 11. REGISTER PERSISTENT REPLACEMENT
+// ============================================================
+//
+// Migration 025_18:
+//
+// Supports safely cancelled orders without a Stripe
+// reservation or session, as well as confirmed expired
+// Stripe checkout sessions.
+//
+// ============================================================
+
+async function registerCheckoutReplacement({
+  paymentDb,
+  cartUserId,
+  attemptId,
+  checkoutTokenHash,
+}) {
+  const result = await paymentDb("/rest/v1/rpc/register_checkout_replacement", {
+    method: "POST",
+
+    body: JSON.stringify({
+      p_cart_user_id: cartUserId,
+
+      p_original_attempt_id: attemptId,
+
+      p_checkout_token_hash: checkoutTokenHash,
+    }),
+  });
+
+  if (!result || typeof result.status !== "string") {
+    throw new Error("Invalid checkout replacement response");
+  }
+
+  if (result.status !== "registered") {
+    return result;
+  }
+
+  if (
+    result.originalAttemptId !== attemptId ||
+    !z.uuid().safeParse(result.replacementAttemptId).success ||
+    result.replacementAttemptId === attemptId
+  ) {
+    throw new Error("Invalid persistent replacement identifier");
+  }
+
+  return result;
+}
+
+// ============================================================
+// 12. RECOVER ORDER WITHOUT STRIPE RESERVATION
+// ============================================================
+
+async function recoverUnreservedCheckout({
+  paymentDb,
+  order,
+  attemptId,
+  cartUserId,
+  cartId,
+  customerId,
+  authorization,
+}) {
+  // ----------------------------------------------------------
+  // A. Verify cart ownership again
+  // ----------------------------------------------------------
+
+  const ownsCart = await verifyCartOwnership({
+    paymentDb,
+
+    cartId,
+
+    cartUserId,
+  });
+
+  if (!ownsCart) {
+    return {
+      status: "unauthorized",
+    };
+  }
+
+  // ----------------------------------------------------------
+  // B. Verify current order and checkout authorization
+  // ----------------------------------------------------------
+
+  const currentOrder = await findOrder(paymentDb, order.id);
+
+  if (
+    !hasValidCheckoutAuthorization({
+      order: currentOrder,
+
+      customerId,
+
+      authorization,
+    })
+  ) {
+    return {
+      status: "unauthorized",
+    };
+  }
+
+  if (
+    !isUnpaidOrder(currentOrder) ||
+    !["active", "cancelled"].includes(currentOrder.order_status)
+  ) {
+    return {
+      status: "not_recoverable",
+    };
+  }
+
+  // ----------------------------------------------------------
+  // C. Atomically cancel the unreserved order
+  // ----------------------------------------------------------
+
+  const cancellation = await cancelUnreservedOrder({
+    paymentDb,
+
+    orderId: order.id,
+
+    checkoutTokenHash: authorization.tokenHash,
+  });
+
+  if (
+    cancellation.status === "session_exists" ||
+    cancellation.status === "reservation_exists"
+  ) {
+    // A concurrent checkout request registered a session
+    // or reservation before cancellation acquired its lock.
+    //
+    // Never register a replacement in this situation.
+
+    return {
+      status: "processing",
+    };
+  }
+
+  if (cancellation.status === "unauthorized") {
+    return {
+      status: "unauthorized",
+    };
+  }
+
+  if (
+    cancellation.status !== "cancelled" &&
+    cancellation.status !== "already_cancelled"
+  ) {
+    return {
+      status: "not_recoverable",
+    };
+  }
+
+  // ----------------------------------------------------------
+  // D. Revalidate authorization before registering replacement
+  // ----------------------------------------------------------
+
+  const cancelledOrder = await findOrder(paymentDb, order.id);
+
+  if (
+    !hasValidCheckoutAuthorization({
+      order: cancelledOrder,
+
+      customerId,
+
+      authorization,
+    })
+  ) {
+    return {
+      status: "unauthorized",
+    };
+  }
+
+  if (
+    !isUnpaidOrder(cancelledOrder) ||
+    cancelledOrder.order_status !== "cancelled"
+  ) {
+    return {
+      status: "not_recoverable",
+    };
+  }
+
+  // ----------------------------------------------------------
+  // E. Register or reuse persistent replacement
+  // ----------------------------------------------------------
+
+  const replacement = await registerCheckoutReplacement({
+    paymentDb,
+
+    cartUserId,
+
+    attemptId,
+
+    checkoutTokenHash: authorization.tokenHash,
+  });
+
+  if (replacement.status === "unauthorized") {
+    return {
+      status: "unauthorized",
+    };
+  }
+
+  if (replacement.status !== "registered") {
+    return {
+      status: "not_recoverable",
+    };
+  }
+
+  return {
+    status: "recovered",
+
+    replacementAttemptId: replacement.replacementAttemptId,
+  };
+}
+
+// ============================================================
+// 13. CONFIRM PREVIOUS PAYMENT
+// ============================================================
+
+async function resolvePreviousPayment({
+  reconciliationService,
+  order,
+  storedSession,
+}) {
+  const result = await reconciliationService.reconcilePayment({
+    orderId: order.id,
+
+    sessionId: storedSession.session_id,
+  });
+
+  if (
+    result.orderId !== order.id ||
+    result.sessionId !== storedSession.session_id
+  ) {
+    throw new Error("Payment reconciliation identity mismatch");
+  }
+
+  return result;
+}
+
+// ============================================================
+// 14. RECOVERY ROUTER
 // ============================================================
 
 export function createCheckoutRecoveryRouter({
@@ -209,7 +755,11 @@ export function createCheckoutRecoveryRouter({
   paymentDb,
   optionalCustomer,
 }) {
-  if (!stripe || typeof stripe.checkout?.sessions?.retrieve !== "function") {
+  if (
+    typeof stripe?.checkout?.sessions?.retrieve !== "function" ||
+    typeof stripe?.checkout?.sessions?.expire !== "function" ||
+    typeof stripe?.checkout?.sessions?.create !== "function"
+  ) {
     throw new TypeError("Stripe client is required");
   }
 
@@ -220,6 +770,12 @@ export function createCheckoutRecoveryRouter({
   if (typeof optionalCustomer !== "function") {
     throw new TypeError("Customer authentication middleware is required");
   }
+
+  const reconciliationService = createPaymentReconciliationService({
+    stripe,
+
+    paymentDb,
+  });
 
   const router = Router();
 
@@ -243,7 +799,7 @@ export function createCheckoutRecoveryRouter({
         return res.status(400).json({
           code: "INVALID_RECOVERY_REQUEST",
 
-          error: "Invalid checkout recovery request",
+          error: "No hemos podido comprobar tu pedido.",
         });
       }
 
@@ -255,7 +811,7 @@ export function createCheckoutRecoveryRouter({
         return res.status(401).json({
           code: "CART_AUTH_INVALID",
 
-          error: "Invalid cart authorization",
+          error: "No hemos podido verificar tu carrito.",
         });
       }
 
@@ -263,12 +819,14 @@ export function createCheckoutRecoveryRouter({
 
       const customerId = res.locals.customerId ?? null;
 
+      let authorizedOrderId = null;
+
       try {
         // ----------------------------------------------------
-        // B. Find original authenticated checkout attempt
+        // B. Find authenticated checkout attempt
         // ----------------------------------------------------
 
-        const attempt = await findCheckoutAttempt({
+        let attempt = await findCheckoutAttempt({
           paymentDb,
 
           attemptId,
@@ -276,26 +834,119 @@ export function createCheckoutRecoveryRouter({
           cartUserId,
         });
 
+        // ----------------------------------------------------
+        // B.1 Resolve interrupted order creation
+        // ----------------------------------------------------
+        //
+        // A missing attempt does not prove that no order
+        // creation request is currently running.
+        //
+        // Migration 025_22 serializes retirement against
+        // order creation using the same advisory lock.
+        //
+        // ----------------------------------------------------
+
         if (!attempt) {
+          const retirement =
+            await retireUncreatedCheckoutAttempt({
+              paymentDb,
+
+              cartUserId,
+
+              attemptId,
+            });
+
+          if (retirement.status === "unauthorized") {
+            return respondUnauthorized(res);
+          }
+
+          if (
+            retirement.originalAttemptId !== attemptId
+          ) {
+            throw new Error(
+              "Checkout retirement identity mismatch",
+            );
+          }
+
+          // No order was created. The original attempt
+          // has been permanently retired.
+
+          if (retirement.status === "retired") {
+            return respondRetired({
+              res,
+
+              attemptId,
+
+              replacementAttemptId:
+                retirement.replacementAttemptId,
+            });
+          }
+
+          // Order creation completed before retirement
+          // obtained the database transaction lock.
+          //
+          // Reload the attempt and continue through all
+          // existing ownership and payment checks.
+
+          if (retirement.status === "order_exists") {
+            attempt = await findCheckoutAttempt({
+              paymentDb,
+
+              attemptId,
+
+              cartUserId,
+            });
+
+            if (!attempt) {
+              return respondRetirementPending(
+                res,
+                attemptId,
+              );
+            }
+
+            if (
+              attempt.order_id.toLowerCase() !==
+              retirement.orderId
+            ) {
+              throw new Error(
+                "Recovered checkout order identity mismatch",
+              );
+            }
+          } else {
+            throw new Error(
+              "Unexpected checkout retirement result",
+            );
+          }
+        }
+
+        // ----------------------------------------------------
+        // C. Verify current cart ownership
+        // ----------------------------------------------------
+
+        const ownsCart = await verifyCartOwnership({
+          paymentDb,
+
+          cartId: attempt.cart_id,
+
+          cartUserId,
+        });
+
+        if (!ownsCart) {
           return respondUnauthorized(res);
         }
 
         // ----------------------------------------------------
-        // C. Retrieve original order
+        // D. Retrieve original order
         // ----------------------------------------------------
 
-        const order = await findOrder(
-          paymentDb,
-
-          attempt.order_id,
-        );
+        const order = await findOrder(paymentDb, attempt.order_id);
 
         if (!order) {
           return respondUnauthorized(res);
         }
 
         // ----------------------------------------------------
-        // D. Verify customer ownership
+        // E. Verify customer ownership
         // ----------------------------------------------------
 
         if (order.customer_id !== customerId) {
@@ -303,7 +954,7 @@ export function createCheckoutRecoveryRouter({
         }
 
         // ----------------------------------------------------
-        // E. Reproduce original checkout authorization
+        // F. Reproduce checkout authorization
         // ----------------------------------------------------
 
         const authorization = createRecoverableCheckoutToken({
@@ -320,68 +971,393 @@ export function createCheckoutRecoveryRouter({
           return respondUnauthorized(res);
         }
 
-        // ----------------------------------------------------
-        // F. Protect completed or paid orders
-        // ----------------------------------------------------
-
-        if (
-          order.payment_status !== "pending" ||
-          order.stock_deducted !== false ||
-          order.paid_at !== null
-        ) {
-          return respondUnavailable(res);
-        }
-
-        if (
-          order.order_status !== "active" &&
-          order.order_status !== "cancelled"
-        ) {
-          return respondUnavailable(res);
-        }
+        authorizedOrderId = order.id;
 
         // ----------------------------------------------------
-        // G. Retrieve original Stripe session
+        // G. Preserve refunded payments
         // ----------------------------------------------------
 
-        const storedSession = await findStripeSession(
-          paymentDb,
+        if (refundedStatuses.has(order.payment_status)) {
+          return respondRefunded({
+            res,
 
-          order.id,
-        );
+            orderId: order.id,
 
-        if (!storedSession) {
-          return respondUnavailable(res);
-        }
+            attemptId,
 
-        if (storedSession.order_id !== order.id) {
-          return respondUnavailable(res);
+            paymentStatus: order.payment_status,
+          });
         }
 
         // ----------------------------------------------------
-        // H. Validate original order amount
+        // H. Validate authoritative amount and currency
         // ----------------------------------------------------
-
-        // All store amounts are denominated in EUR.
-        //
-        // Stripe amounts are represented in integer cents.
-        //
-        // Recovery validates an existing payment session;
-        // it does not create a new Stripe charge.
 
         let amount;
 
+        let currency;
+
         try {
           amount = toMinorUnits(order.total_price);
+
+          currency = toStripeCurrency(order.currency);
         } catch {
           return respondUnavailable(res);
         }
 
-        if (amount <= 0) {
+        if (
+          !Number.isSafeInteger(amount) ||
+          amount <= 0 ||
+          currency !== "eur"
+        ) {
           return respondUnavailable(res);
         }
 
         // ----------------------------------------------------
-        // I. Verify expiration and register replacement
+        // I. Retrieve previous Stripe session
+        // ----------------------------------------------------
+
+        let storedSession = await findStoredStripeSession(paymentDb, order.id);
+
+        // ----------------------------------------------------
+        // J. Recover missing Stripe session
+        // ----------------------------------------------------
+
+        if (!storedSession) {
+          // Paid or failed orders must not initialize
+          // another Stripe payment session.
+
+          if (order.payment_status === "failed") {
+            return respondFailedPayment(res, order.id, attemptId);
+          }
+
+          if (
+            !isUnpaidOrder(order) ||
+            !["active", "cancelled"].includes(order.order_status)
+          ) {
+            return respondMissingSession(res, order.id, attemptId);
+          }
+
+          if (
+            !hasValidCheckoutAuthorization({
+              order,
+
+              customerId,
+
+              authorization,
+            })
+          ) {
+            return respondUnauthorized(res);
+          }
+
+          const assertOrderAvailable = createRecoveryAvailabilityAssertion({
+            paymentDb,
+
+            orderId: order.id,
+
+            attemptId,
+
+            cartId: attempt.cart_id,
+
+            cartUserId,
+
+            customerId,
+
+            authorization,
+
+            amount,
+
+            currency,
+          });
+
+          const sessionRecovery = await recoverMissingStripeSession({
+            stripe,
+
+            paymentDb,
+
+            orderId: order.id,
+
+            amount,
+
+            currency,
+
+            assertOrderAvailable,
+          });
+
+          switch (sessionRecovery.status) {
+            // ------------------------------------------------
+            // J.1 No Stripe reservation exists
+            // ------------------------------------------------
+
+            case "no_reservation": {
+              const recovery = await recoverUnreservedCheckout({
+                paymentDb,
+
+                order,
+
+                attemptId,
+
+                cartUserId,
+
+                cartId: attempt.cart_id,
+
+                customerId,
+
+                authorization,
+              });
+
+              if (recovery.status === "unauthorized") {
+                return respondUnauthorized(res);
+              }
+
+              if (recovery.status === "processing") {
+                return respondPending(res, order.id, attemptId);
+              }
+
+              if (recovery.status !== "recovered") {
+                return respondUnavailable(res);
+              }
+
+              return respondRecovered({
+                res,
+
+                orderId: order.id,
+
+                attemptId,
+
+                replacementAttemptId: recovery.replacementAttemptId,
+              });
+            }
+
+            // ------------------------------------------------
+            // J.2 Reservation retry window has expired
+            // ------------------------------------------------
+
+            case "reservation_expired":
+              return respondMissingSession(res, order.id, attemptId);
+
+            // ------------------------------------------------
+            // J.3 Session found or successfully recovered
+            // ------------------------------------------------
+
+            case "session_found":
+
+            case "session_recovered":
+              storedSession = sessionRecovery.storedSession;
+
+              break;
+
+            default:
+              throw new Error("Invalid Stripe session recovery result");
+          }
+        }
+
+        // ----------------------------------------------------
+        // K. Verify resolved session identity
+        // ----------------------------------------------------
+
+        if (!storedSession || storedSession.order_id !== order.id) {
+          throw new Error("Recovered Stripe session identity mismatch");
+        }
+
+        // ----------------------------------------------------
+        // L. Reconcile previous payment
+        // ----------------------------------------------------
+
+        const payment = await resolvePreviousPayment({
+          reconciliationService,
+
+          order,
+
+          storedSession,
+        });
+
+        // ----------------------------------------------------
+        // M. Return confirmed successful payment
+        // ----------------------------------------------------
+
+        if (payment.status === "paid") {
+          return respondPaid({
+            res,
+
+            orderId: order.id,
+
+            attemptId,
+
+            sessionId: storedSession.session_id,
+
+            checkoutToken: authorization.token,
+          });
+        }
+
+        // ----------------------------------------------------
+        // N. Preserve concurrent refunds
+        // ----------------------------------------------------
+
+        if (refundedStatuses.has(payment.status)) {
+          return respondRefunded({
+            res,
+
+            orderId: order.id,
+
+            attemptId,
+
+            paymentStatus: payment.status,
+          });
+        }
+
+        // ----------------------------------------------------
+        // O. Protect unresolved payments
+        // ----------------------------------------------------
+
+        if (payment.status === "processing") {
+          return respondPending(res, order.id, attemptId);
+        }
+
+        // ----------------------------------------------------
+        // O.1 Recover verified terminal payment failure
+        // ----------------------------------------------------
+        //
+        // Reconciliation has verified terminal failure.
+        // The recovery service independently revalidates
+        // authorization and persistent database evidence.
+        //
+        // Never create a replacement from a failed webhook
+        // or local Stripe session status alone.
+        //
+        // ----------------------------------------------------
+
+        if (payment.status === "failed") {
+          const recovery = await recoverFailedCheckout({
+            paymentDb,
+
+            orderId: order.id,
+
+            attemptId,
+
+            cartUserId,
+
+            customerId,
+
+            sessionId: storedSession.session_id,
+
+            checkoutToken: authorization.token,
+
+            amount,
+
+            currency,
+          });
+
+          if (recovery.orderId !== order.id) {
+            throw new Error(
+              "Failed checkout recovery identity mismatch",
+            );
+          }
+
+          if (recovery.status === "unauthorized") {
+            return respondUnauthorized(res);
+          }
+
+          if (
+            recovery.status === "awaiting_failure_confirmation"
+          ) {
+            return respondPending(
+              res,
+              order.id,
+              attemptId,
+            );
+          }
+
+          if (recovery.status === "not_recoverable") {
+            if (
+              refundedStatuses.has(recovery.paymentStatus)
+            ) {
+              return respondRefunded({
+                res,
+
+                orderId: order.id,
+
+                attemptId,
+
+                paymentStatus: recovery.paymentStatus,
+              });
+            }
+
+            if (
+              recovery.paymentStatus === "processing" ||
+              recovery.paymentStatus === "paid"
+            ) {
+              return respondPending(
+                res,
+                order.id,
+                attemptId,
+              );
+            }
+
+            return respondUnavailable(res);
+          }
+
+          if (
+            recovery.status !== "recovered" ||
+            recovery.originalAttemptId !== attemptId ||
+            !z.uuid().safeParse(
+              recovery.replacementAttemptId,
+            ).success ||
+            recovery.replacementAttemptId === attemptId
+          ) {
+            throw new Error(
+              "Invalid failed checkout replacement result",
+            );
+          }
+
+          return respondRecovered({
+            res,
+
+            orderId: order.id,
+
+            attemptId,
+
+            replacementAttemptId:
+              recovery.replacementAttemptId,
+          });
+        }
+
+        if (payment.status !== "pending" && payment.status !== "expired") {
+          return respondUnavailable(res);
+        }
+
+        // ----------------------------------------------------
+        // P. Revalidate authorization before expiration
+        // ----------------------------------------------------
+
+        const currentOrder = await findOrder(paymentDb, order.id);
+
+        if (
+          !hasValidCheckoutAuthorization({
+            order: currentOrder,
+
+            customerId,
+
+            authorization,
+          })
+        ) {
+          return respondUnauthorized(res);
+        }
+
+        const stillOwnsCart = await verifyCartOwnership({
+          paymentDb,
+
+          cartId: attempt.cart_id,
+
+          cartUserId,
+        });
+
+        if (!stillOwnsCart) {
+          return respondUnauthorized(res);
+        }
+
+        // ----------------------------------------------------
+        // Q. Safely expire and replace previous checkout
         // ----------------------------------------------------
 
         const recovery = await recoverExpiredCheckout({
@@ -402,57 +1378,139 @@ export function createCheckoutRecoveryRouter({
           amount,
         });
 
-        // ----------------------------------------------------
-        // J. Handle delayed webhook processing
-        // ----------------------------------------------------
-
-        if (recovery.status === "awaiting_expiration_confirmation") {
-          res.setHeader("Retry-After", "2");
-
-          return res.status(503).json({
-            code: "CHECKOUT_RECOVERY_PENDING",
-
-            error: "Checkout recovery is pending",
-          });
+        if (recovery.orderId !== order.id) {
+          throw new Error("Checkout recovery identity mismatch");
         }
 
         // ----------------------------------------------------
-        // K. Reject potentially payable sessions
+        // R. Handle payment processing
+        // ----------------------------------------------------
+
+        if (recovery.status === "awaiting_expiration_confirmation") {
+          return respondPending(res, order.id, attemptId);
+        }
+
+        // ----------------------------------------------------
+        // S. Protect payments completed concurrently
         // ----------------------------------------------------
 
         if (recovery.status === "not_recoverable") {
+          if (recovery.paymentStatus === "paid") {
+            return respondPaid({
+              res,
+
+              orderId: order.id,
+
+              attemptId,
+
+              sessionId: storedSession.session_id,
+
+              checkoutToken: authorization.token,
+            });
+          }
+
+          if (refundedStatuses.has(recovery.paymentStatus)) {
+            return respondRefunded({
+              res,
+
+              orderId: order.id,
+
+              attemptId,
+
+              paymentStatus: recovery.paymentStatus,
+            });
+          }
+
+          if (recovery.paymentStatus === "processing") {
+            return respondPending(res, order.id, attemptId);
+          }
+
+          if (recovery.paymentStatus === "failed") {
+            return respondFailedPayment(res, order.id, attemptId);
+          }
+
           return respondUnavailable(res);
         }
 
         // ----------------------------------------------------
-        // L. Return persistent replacement attempt
+        // T. Validate persistent replacement
         // ----------------------------------------------------
 
         if (
           recovery.status !== "recovered" ||
-          recovery.orderId !== order.id ||
           recovery.originalAttemptId !== attemptId ||
-          !z.uuid().safeParse(recovery.replacementAttemptId).success
+          !z.uuid().safeParse(recovery.replacementAttemptId).success ||
+          recovery.replacementAttemptId === attemptId
         ) {
-          throw new Error("Invalid recovery result");
+          throw new Error("Invalid checkout replacement result");
         }
 
-        return res.status(200).json({
-          status: "recovered",
+        // ----------------------------------------------------
+        // U. Preserve successful recovery contract
+        // ----------------------------------------------------
 
-          originalOrderId: order.id,
+        return respondRecovered({
+          res,
 
-          originalAttemptId: attemptId,
+          orderId: order.id,
+
+          attemptId,
 
           replacementAttemptId: recovery.replacementAttemptId,
         });
       } catch (error) {
         // ----------------------------------------------------
-        // M. Handle recovery errors
+        // Handle checkout attempt retirement errors
         // ----------------------------------------------------
 
-        if (error instanceof ExpiredCheckoutRecoveryError) {
-          console.warn("Checkout recovery rejected", {
+        if (
+          error instanceof CheckoutAttemptRetirementError
+        ) {
+          console.warn(
+            "Checkout attempt retirement deferred",
+            {
+              attemptId,
+
+              code: error.code,
+
+              retryable: error.retryable === true,
+            },
+          );
+
+          if (error.retryable === true) {
+            return respondRetirementPending(
+              res,
+              attemptId,
+            );
+          }
+
+          return respondUnavailable(res);
+        }
+
+        // ----------------------------------------------------
+        // V. Handle reservation errors
+        // ----------------------------------------------------
+
+        if (error instanceof StripeReservationError) {
+          console.warn("Checkout reservation recovery deferred", {
+            attemptId,
+
+            code: error.code,
+          });
+
+          if (authorizedOrderId && error.code === "RESERVATION_EXPIRED") {
+            return respondMissingSession(res, authorizedOrderId, attemptId);
+          }
+
+          return respondUnavailable(res);
+        }
+
+        // ----------------------------------------------------
+        // W. Handle shared Stripe session errors
+        // ----------------------------------------------------
+
+        if (error instanceof StripeCheckoutSessionError) {
+          console.warn("Stripe session recovery deferred", {
             attemptId,
 
             code: error.code,
@@ -463,17 +1521,94 @@ export function createCheckoutRecoveryRouter({
           }
 
           if (
-            error.code === "CANCELLATION_REJECTED" ||
-            error.code === "REPLACEMENT_REJECTED" ||
-            error.code === "SESSION_VERIFICATION_FAILED" ||
-            error.code === "ORDER_VERIFICATION_FAILED"
+            authorizedOrderId &&
+            ["ORDER_NOT_AVAILABLE", "SESSION_PERSISTENCE_CONFLICT"].includes(
+              error.code,
+            )
+          ) {
+            return respondPending(res, authorizedOrderId, attemptId);
+          }
+
+          return respondUnavailable(res);
+        }
+
+        // ----------------------------------------------------
+        // X. Handle concurrent Stripe initialization
+        // ----------------------------------------------------
+
+        if (authorizedOrderId && error?.code === "idempotency_key_in_use") {
+          return respondPending(res, authorizedOrderId, attemptId);
+        }
+
+        // ----------------------------------------------------
+        // Y. Handle temporary Stripe failures
+        // ----------------------------------------------------
+
+        if (
+          authorizedOrderId &&
+          [
+            "StripeConnectionError",
+            "StripeAPIError",
+            "StripeRateLimitError",
+          ].includes(error?.type)
+        ) {
+          return respondPending(res, authorizedOrderId, attemptId);
+        }
+
+        // ----------------------------------------------------
+        // Z. Handle known recovery errors
+        // ----------------------------------------------------
+
+        if (
+          error instanceof ExpiredCheckoutRecoveryError ||
+          error instanceof FailedCheckoutRecoveryError ||
+          error instanceof PaymentReconciliationError
+        ) {
+          console.warn("Checkout recovery deferred", {
+            attemptId,
+
+            code: error.code,
+
+            retryable: error.retryable === true,
+          });
+
+          if (error.code === "RECOVERY_UNAUTHORIZED") {
+            return respondUnauthorized(res);
+          }
+
+          if (
+            authorizedOrderId &&
+            (error.retryable === true ||
+              error.code === "PAYMENT_REQUIRES_RECONCILIATION")
+          ) {
+            return respondPending(res, authorizedOrderId, attemptId);
+          }
+
+          if (
+            [
+              "CANCELLATION_REJECTED",
+
+              "REPLACEMENT_REJECTED",
+
+              "SESSION_VERIFICATION_FAILED",
+
+              "ORDER_VERIFICATION_FAILED",
+
+              "SESSION_OWNERSHIP_MISMATCH",
+
+              "ORDER_REFERENCE_MISMATCH",
+
+              "CURRENCY_MISMATCH",
+
+              "AMOUNT_MISMATCH",
+            ].includes(error.code)
           ) {
             return respondUnavailable(res);
           }
         }
 
         // ----------------------------------------------------
-        // N. Handle unexpected failures
+        // Handle unexpected failures
         // ----------------------------------------------------
 
         console.error("Checkout recovery failed", {
@@ -485,7 +1620,7 @@ export function createCheckoutRecoveryRouter({
         return res.status(500).json({
           code: "CHECKOUT_RECOVERY_FAILED",
 
-          error: "Could not recover checkout",
+          error: "No hemos podido comprobar tu pedido. Inténtalo de nuevo.",
         });
       }
     },
