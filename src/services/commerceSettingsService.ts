@@ -29,6 +29,18 @@ const COMMERCE_SETTINGS_URL = `${API_BASE_URL}/api/commerce/settings`;
 
 const REQUEST_TIMEOUT_MS = 15_000;
 
+const MAX_REQUEST_ATTEMPTS = 3;
+
+const RETRY_DELAYS_MS = [500, 1_000] as const;
+
+const RETRYABLE_HTTP_STATUSES = new Set([
+  408,
+  500,
+  502,
+  503,
+  504,
+]);
+
 // ============================================================
 // 2. ERROR HANDLING
 // ============================================================
@@ -54,8 +66,71 @@ export class CommerceSettingsError extends Error {
   }
 }
 
+class RetryableCommerceSettingsError extends CommerceSettingsError {
+  constructor(
+    code: CommerceSettingsErrorCode,
+    message: string,
+  ) {
+    super(code, message);
+  }
+}
+
+function createAbortedError(): CommerceSettingsError {
+  return new CommerceSettingsError(
+    "REQUEST_ABORTED",
+    "La solicitud ha sido cancelada.",
+  );
+}
+
+function assertNotAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) {
+    throw createAbortedError();
+  }
+}
+
 // ============================================================
-// 3. RUNTIME VALIDATION
+// 3. ABORTABLE RETRY DELAY
+// ============================================================
+
+function waitForRetry(
+  delayMs: number,
+  signal?: AbortSignal,
+): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(createAbortedError());
+
+      return;
+    }
+
+    function cleanup(): void {
+      signal?.removeEventListener("abort", handleAbort);
+    }
+
+    function handleAbort(): void {
+      globalThis.clearTimeout(timeout);
+
+      cleanup();
+
+      reject(createAbortedError());
+    }
+
+    const timeout = globalThis.setTimeout(() => {
+      cleanup();
+
+      resolve();
+    }, delayMs);
+
+    signal?.addEventListener(
+      "abort",
+      handleAbort,
+      { once: true },
+    );
+  });
+}
+
+// ============================================================
+// 4. RUNTIME VALIDATION
 // ============================================================
 
 function isRecord(
@@ -89,7 +164,7 @@ function invalidResponse(): never {
 }
 
 // ============================================================
-// 4. SHIPPING METHOD VALIDATION
+// 5. SHIPPING METHOD VALIDATION
 // ============================================================
 
 function parseShippingMethod(
@@ -119,7 +194,7 @@ function parseShippingMethod(
 }
 
 // ============================================================
-// 5. SHIPPING SETTINGS VALIDATION
+// 6. SHIPPING SETTINGS VALIDATION
 // ============================================================
 
 function parseShippingSettings(
@@ -166,7 +241,7 @@ function parseShippingSettings(
 }
 
 // ============================================================
-// 6. COMMERCE SETTINGS VALIDATION
+// 7. COMMERCE SETTINGS VALIDATION
 // ============================================================
 
 function parseCommerceSettings(
@@ -205,12 +280,14 @@ function parseCommerceSettings(
 }
 
 // ============================================================
-// 7. FETCH PUBLIC COMMERCE SETTINGS
+// 8. SINGLE COMMERCE SETTINGS REQUEST
 // ============================================================
 
-export async function getCommerceSettings(
+async function requestCommerceSettings(
   signal?: AbortSignal,
 ): Promise<CommerceSettings> {
+  assertNotAborted(signal);
+
   const timeoutSignal = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
 
   const requestSignal = signal
@@ -238,12 +315,31 @@ export async function getCommerceSettings(
       },
     );
 
+    assertNotAborted(signal);
+
+    // --------------------------------------------------------
+    // A. Temporary backend failures
+    // --------------------------------------------------------
+
     if (response.status === 503) {
-      throw new CommerceSettingsError(
+      throw new RetryableCommerceSettingsError(
         "COMMERCE_UNAVAILABLE",
         "La configuración de la tienda no está disponible en este momento.",
       );
     }
+
+    if (
+      RETRYABLE_HTTP_STATUSES.has(response.status)
+    ) {
+      throw new RetryableCommerceSettingsError(
+        "FETCH_FAILED",
+        "No hemos podido cargar la configuración de la tienda.",
+      );
+    }
+
+    // --------------------------------------------------------
+    // B. Non-retryable HTTP errors
+    // --------------------------------------------------------
 
     if (!response.ok) {
       throw new CommerceSettingsError(
@@ -251,6 +347,10 @@ export async function getCommerceSettings(
         "No hemos podido cargar la configuración de la tienda.",
       );
     }
+
+    // --------------------------------------------------------
+    // C. Validate response content type
+    // --------------------------------------------------------
 
     const contentType = response.headers.get("content-type");
 
@@ -262,6 +362,10 @@ export async function getCommerceSettings(
       return invalidResponse();
     }
 
+    // --------------------------------------------------------
+    // D. Parse response body
+    // --------------------------------------------------------
+
     let payload: unknown;
 
     try {
@@ -271,22 +375,34 @@ export async function getCommerceSettings(
         throw error;
       }
 
+      if (error instanceof TypeError) {
+        throw new RetryableCommerceSettingsError(
+          "FETCH_FAILED",
+          "No hemos podido recibir la configuración de la tienda.",
+        );
+      }
+
       return invalidResponse();
     }
 
-    return parseCommerceSettings(
-      payload,
-    );
+    assertNotAborted(signal);
+
+    // --------------------------------------------------------
+    // E. Preserve strict runtime validation
+    // --------------------------------------------------------
+
+    return parseCommerceSettings(payload);
   } catch (error) {
+    // Explicit cancellation must never trigger a retry.
+
     if (signal?.aborted) {
-      throw new CommerceSettingsError(
-        "REQUEST_ABORTED",
-        "La solicitud ha sido cancelada.",
-      );
+      throw createAbortedError();
     }
 
+    // Each request receives its own timeout.
+
     if (timeoutSignal.aborted) {
-      throw new CommerceSettingsError(
+      throw new RetryableCommerceSettingsError(
         "REQUEST_TIMEOUT",
         "La tienda está tardando demasiado en responder. Inténtalo de nuevo.",
       );
@@ -298,9 +414,63 @@ export async function getCommerceSettings(
       throw error;
     }
 
+    // Fetch network failures may be temporary.
+
+    if (error instanceof TypeError) {
+      throw new RetryableCommerceSettingsError(
+        "FETCH_FAILED",
+        "No hemos podido conectar con la tienda. Inténtalo de nuevo.",
+      );
+    }
+
     throw new CommerceSettingsError(
       "FETCH_FAILED",
       "No hemos podido conectar con la tienda. Inténtalo de nuevo.",
     );
   }
+}
+
+// ============================================================
+// 9. PUBLIC COMMERCE SETTINGS SERVICE
+// ============================================================
+
+export async function getCommerceSettings(
+  signal?: AbortSignal,
+): Promise<CommerceSettings> {
+  for (
+    let attempt = 0;
+    attempt < MAX_REQUEST_ATTEMPTS;
+    attempt += 1
+  ) {
+    assertNotAborted(signal);
+
+    try {
+      return await requestCommerceSettings(signal);
+    } catch (error) {
+      assertNotAborted(signal);
+
+      const isRetryable = error instanceof RetryableCommerceSettingsError;
+
+      const hasRemainingAttempts = attempt + 1 < MAX_REQUEST_ATTEMPTS;
+
+      if (
+        !isRetryable ||
+        !hasRemainingAttempts
+      ) {
+        throw error;
+      }
+
+      const retryDelay = RETRY_DELAYS_MS[attempt] ?? 1_000;
+
+      await waitForRetry(
+        retryDelay,
+        signal,
+      );
+    }
+  }
+
+  throw new CommerceSettingsError(
+    "FETCH_FAILED",
+    "No hemos podido cargar la configuración de la tienda.",
+  );
 }

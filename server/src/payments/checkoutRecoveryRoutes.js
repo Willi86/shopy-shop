@@ -32,6 +32,11 @@ import {
 import { StripeReservationError } from "./stripeCheckoutReservation.js";
 
 import {
+  registerStaleCheckoutReplacement,
+  StaleCheckoutRecoveryError,
+} from "./staleCheckoutRecovery.js";
+
+import {
   retireUncreatedCheckoutAttempt,
   CheckoutAttemptRetirementError,
 } from "./checkoutAttemptRetirementService.js";
@@ -946,15 +951,26 @@ export function createCheckoutRecoveryRouter({
         }
 
         // ----------------------------------------------------
-        // E. Verify customer ownership
+        // E. Restrict permitted customer transitions
         // ----------------------------------------------------
 
-        if (order.customer_id !== customerId) {
+        const sameCustomer =
+          order.customer_id === customerId;
+
+        const guestToCustomer =
+          order.customer_id === null &&
+          customerId !== null &&
+          z.uuid().safeParse(customerId).success;
+
+        // Never allow one registered customer to recover
+        // another registered customer's checkout.
+
+        if (!sameCustomer && !guestToCustomer) {
           return respondUnauthorized(res);
         }
 
         // ----------------------------------------------------
-        // F. Reproduce checkout authorization
+        // F. Reproduce original checkout authorization
         // ----------------------------------------------------
 
         const authorization = createRecoverableCheckoutToken({
@@ -968,6 +984,59 @@ export function createCheckoutRecoveryRouter({
         });
 
         if (authorization.tokenHash !== order.checkout_token_hash) {
+          return respondUnauthorized(res);
+        }
+
+        // ----------------------------------------------------
+        // F.1 Recover conclusively cancelled stale checkout
+        // ----------------------------------------------------
+        //
+        // Migration 025_23 independently verifies cart
+        // ownership, token hash, cancelled order state,
+        // unpaid payment state and verified Stripe expiration.
+        //
+        // This operation does not authorize access to the
+        // original order or its payment session.
+        //
+        // ----------------------------------------------------
+
+        const validAuthorization =
+          hasValidCheckoutAuthorization({
+            order,
+
+            customerId,
+
+            authorization,
+          });
+
+        if (
+          !validAuthorization &&
+          order.order_status === "cancelled" &&
+          isUnpaidOrder(order)
+        ) {
+          const replacement =
+            await registerStaleCheckoutReplacement({
+              paymentDb,
+
+              cartUserId,
+
+              attemptId,
+
+              checkoutTokenHash: authorization.tokenHash,
+            });
+
+          if (replacement.status !== "stale_replaced") {
+            return respondUnauthorized(res);
+          }
+
+          return res.status(200).json(replacement);
+        }
+
+        // ----------------------------------------------------
+        // F.2 Preserve original customer ownership protection
+        // ----------------------------------------------------
+
+        if (!sameCustomer) {
           return respondUnauthorized(res);
         }
 
@@ -1459,6 +1528,29 @@ export function createCheckoutRecoveryRouter({
           replacementAttemptId: recovery.replacementAttemptId,
         });
       } catch (error) {
+        // ----------------------------------------------------
+        // Handle restricted stale checkout recovery errors
+        // ----------------------------------------------------
+
+        if (error instanceof StaleCheckoutRecoveryError) {
+          console.warn("Stale checkout recovery deferred", {
+            attemptId,
+
+            code: error.code,
+
+            retryable: error.retryable === true,
+          });
+
+          if (error.retryable === true) {
+            return respondRetirementPending(
+              res,
+              attemptId,
+            );
+          }
+
+          return respondUnavailable(res);
+        }
+
         // ----------------------------------------------------
         // Handle checkout attempt retirement errors
         // ----------------------------------------------------

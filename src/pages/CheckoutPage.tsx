@@ -847,10 +847,24 @@ function CheckoutPage() {
         }
 
         // ----------------------------------------------------
-        // F.1 No order was created
+        // F.1 Adopt restricted checkout replacement
+        // ----------------------------------------------------
+        //
+        // Retired:
+        // The original attempt never created an order.
+        //
+        // Stale replaced:
+        // The original order was conclusively cancelled
+        // and its Stripe expiration independently verified.
+        //
+        // Neither response grants access to an old order.
+        //
         // ----------------------------------------------------
 
-        if (recovery.status === "retired") {
+        if (
+          recovery.status === "retired" ||
+          recovery.status === "stale_replaced"
+        ) {
           checkoutAttempt =
             await adoptCheckoutRecovery(
               recovery,
