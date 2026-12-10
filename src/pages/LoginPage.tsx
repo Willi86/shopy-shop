@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Link, Navigate } from "react-router";
+import { Link, Navigate, useLocation, useSearchParams } from "react-router";
 
 import { useAuth } from "../features/auth/useAuth";
 
@@ -16,6 +16,37 @@ const API_BASE_URL = (
 const CURRENT_YEAR = new Date().getFullYear();
 
 type LoginProvider = "google" | "github";
+
+// ============================================================
+// SAFE OAUTH ERROR MESSAGES
+// ============================================================
+
+function getOAuthErrorMessage(
+  value: string | null,
+): string | null {
+  if (value === null) {
+    return null;
+  }
+
+  switch (value) {
+    case "Google login was cancelled":
+    case "GitHub login was cancelled":
+    case "access_denied":
+      return "Has cancelado el inicio de sesión. Puedes volver a intentarlo cuando quieras.";
+
+    case "Invalid or expired login request":
+      return "La solicitud de acceso ha caducado o no es válida. Vuelve a iniciar sesión.";
+
+    case "Your Google email is not verified":
+      return "Debes verificar tu correo electrónico en Google antes de continuar.";
+
+    case "Could not sign in with Google":
+      return "No hemos podido iniciar sesión con Google. Inténtalo de nuevo.";
+
+    default:
+      return "No hemos podido completar el inicio de sesión. Inténtalo de nuevo.";
+  }
+}
 
 // ============================================================
 // ICONS
@@ -120,7 +151,24 @@ function LockIcon() {
 // ============================================================
 
 function LoginPage() {
-  const { isAdmin, isLoading } = useAuth();
+  const {
+    isAdmin,
+    isCustomer,
+    isLoading,
+    customerSessionError,
+    adminSessionError,
+  } = useAuth();
+
+  const location = useLocation();
+
+  const adminRequired =
+    location.state?.adminRequired === true;
+
+  const [searchParams, setSearchParams] = useSearchParams();
+
+  const oauthError = getOAuthErrorMessage(
+    searchParams.get("authError"),
+  );
 
   const [pendingProvider, setPendingProvider] = useState<LoginProvider | null>(
     null,
@@ -129,6 +177,12 @@ function LoginPage() {
   const [error, setError] = useState<string | null>(null);
 
   const isRedirecting = pendingProvider !== null;
+
+  const visibleError =
+    error ??
+    oauthError ??
+    customerSessionError ??
+    adminSessionError;
 
   // ==========================================================
   // AUTHENTICATION
@@ -140,6 +194,17 @@ function LoginPage() {
     }
 
     setError(null);
+
+    if (searchParams.has("authError")) {
+      const nextParams = new URLSearchParams(searchParams);
+
+      nextParams.delete("authError");
+
+      setSearchParams(nextParams, {
+        replace: true,
+      });
+    }
+
     setPendingProvider(provider);
 
     try {
@@ -155,19 +220,25 @@ function LoginPage() {
   }
 
   // ==========================================================
-  // EXISTING ADMINISTRATOR SESSION
+  // EXISTING VERIFIED APPLICATION SESSIONS
   // ==========================================================
 
   /*
-   * GitHub administrator authentication is independent
-   * from Supabase customer and anonymous cart sessions.
+   * Customer and administrator authentication are
+   * verified by the Express backend.
    *
-   * The verified administrator identity is sufficient
-   * to redirect an authenticated administrator.
+   * Supabase remains responsible for cart identity.
+   *
+   * Wait for initial session verification before
+   * redirecting to a protected application page.
    */
 
   if (!isLoading && isAdmin) {
     return <Navigate to="/admin" replace />;
+  }
+
+  if (!isLoading && isCustomer && !adminRequired) {
+    return <Navigate to="/my-account" replace />;
   }
 
   // ==========================================================
@@ -271,12 +342,37 @@ function LoginPage() {
 
           {/* Error feedback */}
 
-          {error && (
+          {visibleError && !isRedirecting && (
             <div
               role="alert"
-              className="mt-5 rounded-xl border border-red-200 bg-red-50 p-4 text-sm leading-6 text-red-800"
+              className="mt-5 flex items-start gap-3 rounded-2xl border border-[#E6C7BB] bg-[#FAF0EB] p-4 text-sm leading-6 text-[#754438]"
             >
-              {error}
+              <svg
+                aria-hidden="true"
+                width="20"
+                height="20"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.5"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                className="mt-0.5 shrink-0"
+              >
+                <circle cx="12" cy="12" r="9" />
+                <path d="M12 8v4" />
+                <path d="M12 16h.01" />
+              </svg>
+
+              <div>
+                <p className="font-semibold">
+                  No se ha completado el acceso
+                </p>
+
+                <p className="mt-1">
+                  {visibleError}
+                </p>
+              </div>
             </div>
           )}
 
@@ -307,7 +403,7 @@ function LoginPage() {
 
         {/* Administrator authentication */}
 
-        <details className="mt-6 rounded-2xl border border-[#E8DFD9] bg-white/70">
+        <details open={adminRequired || undefined} className="mt-6 rounded-2xl border border-[#E8DFD9] bg-white/70">
           <summary className="cursor-pointer select-none rounded-2xl px-5 py-4 text-center text-xs font-medium text-[#756A63] transition hover:bg-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#89776D]">
             Acceso de administración
           </summary>

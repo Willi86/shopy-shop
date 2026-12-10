@@ -10,10 +10,15 @@ import type { Session } from "@supabase/supabase-js";
 
 import { supabase } from "../../lib/supabase";
 
-import { AuthContext, type GithubAdmin, type UserRole } from "./authContext";
+import {
+  AuthContext,
+  type Customer,
+  type GithubAdmin,
+  type UserRole,
+} from "./authContext";
 
 // ============================================================
-// CONFIGURATION
+// 1. CONFIGURATION
 // ============================================================
 
 type AuthProviderProps = {
@@ -30,9 +35,40 @@ const REQUEST_TIMEOUT_MS = 10_000;
 
 const SESSION_REFRESH_INTERVAL_MS = 60_000;
 
+const UUID_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 // ============================================================
-// GITHUB ADMINISTRATOR SESSION
+// 2. RESPONSE VALIDATION
 // ============================================================
+
+function parseCustomer(value: unknown): Customer {
+  if (
+    typeof value !== "object" ||
+    value === null ||
+    !("id" in value) ||
+    !("email" in value) ||
+    !("name" in value)
+  ) {
+    throw new Error("Invalid customer session response.");
+  }
+
+  if (
+    typeof value.id !== "string" ||
+    !UUID_PATTERN.test(value.id) ||
+    typeof value.email !== "string" ||
+    value.email.trim().length === 0 ||
+    typeof value.name !== "string"
+  ) {
+    throw new Error("Invalid customer identity.");
+  }
+
+  return {
+    id: value.id,
+    email: value.email,
+    name: value.name,
+  };
+}
 
 function parseGithubAdmin(value: unknown): GithubAdmin {
   if (
@@ -67,20 +103,20 @@ function parseGithubAdmin(value: unknown): GithubAdmin {
   };
 }
 
-async function getGithubAdmin(
-  signal?: AbortSignal,
-): Promise<GithubAdmin | null> {
-  const timeoutSignal = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
+// ============================================================
+// 3. BACKEND SESSION REQUESTS
+// ============================================================
 
-  const requestSignal = signal
-    ? AbortSignal.any([signal, timeoutSignal])
-    : timeoutSignal;
-
-  const response = await fetch(`${API_BASE_URL}/api/auth/github/me`, {
+async function getVerifiedSession<T>(
+  path: string,
+  parser: (value: unknown) => T,
+  signal: AbortSignal,
+): Promise<T | null> {
+  const response = await fetch(`${API_BASE_URL}${path}`, {
     method: "GET",
     credentials: "include",
     cache: "no-store",
-    signal: requestSignal,
+    signal: AbortSignal.any([signal, AbortSignal.timeout(REQUEST_TIMEOUT_MS)]),
     headers: {
       Accept: "application/json",
     },
@@ -95,26 +131,63 @@ async function getGithubAdmin(
   }
 
   if (!response.ok) {
-    throw new Error("Administrator session verification failed.");
+    throw new Error("Session verification failed.");
   }
 
   const data: unknown = await response.json();
 
-  return parseGithubAdmin(data);
+  return parser(data);
+}
+
+async function getCustomer(signal: AbortSignal): Promise<Customer | null> {
+  return getVerifiedSession("/api/auth/me", parseCustomer, signal);
+}
+
+async function getGithubAdmin(
+  signal: AbortSignal,
+): Promise<GithubAdmin | null> {
+  return getVerifiedSession("/api/auth/github/me", parseGithubAdmin, signal);
+}
+
+async function logoutBackendSession(path: string): Promise<void> {
+  const response = await fetch(`${API_BASE_URL}${path}`, {
+    method: "POST",
+    credentials: "include",
+    cache: "no-store",
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    headers: {
+      Accept: "application/json",
+    },
+  });
+
+  if (!response.ok) {
+    throw new Error("Session logout failed.");
+  }
 }
 
 // ============================================================
-// AUTHENTICATION PROVIDER
+// 4. AUTHENTICATION PROVIDER
 // ============================================================
 
 export function AuthProvider({ children }: AuthProviderProps) {
+  // Supabase identity: shopping cart.
   const [session, setSession] = useState<Session | null>(null);
 
+  // Express identity: Google customer.
+  const [customer, setCustomer] = useState<Customer | null>(null);
+
+  // Express identity: GitHub administrator.
   const [githubAdmin, setGithubAdmin] = useState<GithubAdmin | null>(null);
 
   const [isSupabaseLoading, setIsSupabaseLoading] = useState(true);
 
+  const [isCustomerLoading, setIsCustomerLoading] = useState(true);
+
   const [isAdminLoading, setIsAdminLoading] = useState(true);
+
+  const [customerSessionError, setCustomerSessionError] = useState<
+    string | null
+  >(null);
 
   const [adminSessionError, setAdminSessionError] = useState<string | null>(
     null,
@@ -124,32 +197,95 @@ export function AuthProvider({ children }: AuthProviderProps) {
 
   const signingOutRef = useRef(false);
 
+  const customerLogoutRef = useRef<Promise<void> | null>(null);
+
+  const customerRequestRef = useRef<AbortController | null>(null);
+
   const adminRequestRef = useRef<AbortController | null>(null);
 
   // ==========================================================
-  // DERIVED AUTHENTICATION STATE
+  // 5. DERIVED AUTHENTICATION STATE
   // ==========================================================
 
   const user = session?.user ?? null;
 
   const isAnonymous = user?.is_anonymous === true;
 
-  const isAdmin = githubAdmin !== null;
+  const isCustomer = customer !== null;
 
-  const hasSupabaseIdentity = user !== null && !isAnonymous;
+  const isAdmin = githubAdmin !== null;
 
   const role: UserRole | null = isAdmin
     ? "admin"
-    : hasSupabaseIdentity
+    : isCustomer
       ? "customer"
       : null;
 
-  const isLoggedIn = isAdmin || hasSupabaseIdentity;
+  const isLoggedIn = isCustomer || isAdmin;
 
-  const isLoading = isSupabaseLoading || isAdminLoading;
+  const isLoading = isSupabaseLoading || isCustomerLoading || isAdminLoading;
 
   // ==========================================================
-  // ADMINISTRATOR SESSION VERIFICATION
+  // 6. CUSTOMER SESSION VERIFICATION
+  // ==========================================================
+
+  const refreshCustomerSession = useCallback(async (): Promise<void> => {
+    if (
+      !mountedRef.current ||
+      signingOutRef.current ||
+      customerLogoutRef.current
+    ) {
+      return;
+    }
+
+    customerRequestRef.current?.abort();
+
+    const controller = new AbortController();
+
+    customerRequestRef.current = controller;
+
+    function isCurrentRequest(): boolean {
+      return (
+        mountedRef.current &&
+        !controller.signal.aborted &&
+        !signingOutRef.current &&
+        !customerLogoutRef.current &&
+        customerRequestRef.current === controller
+      );
+    }
+
+    try {
+      const verifiedCustomer = await getCustomer(controller.signal);
+
+      if (!isCurrentRequest()) {
+        return;
+      }
+
+      setCustomer(verifiedCustomer);
+
+      setCustomerSessionError(null);
+    } catch {
+      if (!isCurrentRequest()) {
+        return;
+      }
+
+      // Fail closed when identity cannot be verified.
+      setCustomer(null);
+
+      setCustomerSessionError(
+        "No hemos podido verificar tu sesión. Inténtalo de nuevo.",
+      );
+    } finally {
+      if (isCurrentRequest()) {
+        customerRequestRef.current = null;
+
+        setIsCustomerLoading(false);
+      }
+    }
+  }, []);
+
+  // ==========================================================
+  // 7. ADMINISTRATOR SESSION VERIFICATION
   // ==========================================================
 
   const refreshAdminSession = useCallback(async (): Promise<void> => {
@@ -157,23 +293,25 @@ export function AuthProvider({ children }: AuthProviderProps) {
       return;
     }
 
-    // Cancel any previous verification request.
-
     adminRequestRef.current?.abort();
 
     const controller = new AbortController();
 
     adminRequestRef.current = controller;
 
+    function isCurrentRequest(): boolean {
+      return (
+        mountedRef.current &&
+        !controller.signal.aborted &&
+        !signingOutRef.current &&
+        adminRequestRef.current === controller
+      );
+    }
+
     try {
       const admin = await getGithubAdmin(controller.signal);
 
-      if (
-        controller.signal.aborted ||
-        !mountedRef.current ||
-        signingOutRef.current ||
-        adminRequestRef.current !== controller
-      ) {
+      if (!isCurrentRequest()) {
         return;
       }
 
@@ -181,30 +319,18 @@ export function AuthProvider({ children }: AuthProviderProps) {
 
       setAdminSessionError(null);
     } catch {
-      if (
-        controller.signal.aborted ||
-        !mountedRef.current ||
-        signingOutRef.current ||
-        adminRequestRef.current !== controller
-      ) {
+      if (!isCurrentRequest()) {
         return;
       }
 
-      // Fail closed. An unverified session must
-      // never grant administrator permissions.
-
+      // Never grant unverified administrator access.
       setGithubAdmin(null);
 
       setAdminSessionError(
         "No se ha podido verificar la sesión de administración.",
       );
     } finally {
-      if (
-        !controller.signal.aborted &&
-        mountedRef.current &&
-        !signingOutRef.current &&
-        adminRequestRef.current === controller
-      ) {
+      if (isCurrentRequest()) {
         adminRequestRef.current = null;
 
         setIsAdminLoading(false);
@@ -213,36 +339,26 @@ export function AuthProvider({ children }: AuthProviderProps) {
   }, []);
 
   // ==========================================================
-  // INITIALIZE AUTHENTICATION
+  // 8. INITIALIZE AUTHENTICATION
   // ==========================================================
 
   useEffect(() => {
     mountedRef.current = true;
 
-    /*
-     * Schedule the initial external session verification
-     * outside the synchronous effect execution.
-     *
-     * Loading state is already initialized to true,
-     * so no synchronous state update is necessary.
-     *
-     * The scheduled callback can be cancelled during
-     * unmounting and React StrictMode cleanup.
-     */
-
     const initialVerificationId = window.setTimeout(() => {
       if (mountedRef.current && !signingOutRef.current) {
+        void refreshCustomerSession();
+
         void refreshAdminSession();
       }
     }, 0);
 
     /*
-     * Supabase authentication is independent from GitHub.
+     * Supabase remains responsible for the cart identity.
      *
-     * INITIAL_SESSION provides the existing local session
-     * when the subscription is initialized.
-     *
-     * No profile lookup is performed here.
+     * A Supabase session must never be interpreted as
+     * proof of a Google customer or GitHub administrator
+     * session.
      */
 
     const {
@@ -262,20 +378,28 @@ export function AuthProvider({ children }: AuthProviderProps) {
 
       window.clearTimeout(initialVerificationId);
 
+      customerRequestRef.current?.abort();
+
       adminRequestRef.current?.abort();
+
+      customerRequestRef.current = null;
 
       adminRequestRef.current = null;
 
       subscription.unsubscribe();
     };
-  }, [refreshAdminSession]);
+  }, [refreshCustomerSession, refreshAdminSession]);
 
   // ==========================================================
-  // ADMINISTRATOR SESSION REVALIDATION
+  // 9. SESSION REVALIDATION
   // ==========================================================
 
   useEffect(() => {
     function handleWindowFocus() {
+      if (customer !== null || customerSessionError !== null) {
+        void refreshCustomerSession();
+      }
+
       if (githubAdmin !== null || adminSessionError !== null) {
         void refreshAdminSession();
       }
@@ -292,18 +416,17 @@ export function AuthProvider({ children }: AuthProviderProps) {
     document.addEventListener("visibilitychange", handleVisibilityChange);
 
     /*
-     * Periodically revalidate an active administrator
-     * session while the page is visible.
+     * Periodically revalidate authenticated sessions.
      *
-     * Ordinary visitors do not generate recurring
-     * administrator verification requests.
+     * Ordinary guest visitors do not generate recurring
+     * authentication verification requests.
      */
 
     const intervalId =
-      githubAdmin !== null
+      customer !== null || githubAdmin !== null
         ? window.setInterval(() => {
             if (document.visibilityState === "visible") {
-              void refreshAdminSession();
+              handleWindowFocus();
             }
           }, SESSION_REFRESH_INTERVAL_MS)
         : null;
@@ -317,10 +440,59 @@ export function AuthProvider({ children }: AuthProviderProps) {
         window.clearInterval(intervalId);
       }
     };
-  }, [githubAdmin, adminSessionError, refreshAdminSession]);
+  }, [
+    customer,
+    githubAdmin,
+    customerSessionError,
+    adminSessionError,
+    refreshCustomerSession,
+    refreshAdminSession,
+  ]);
 
   // ==========================================================
-  // SIGN OUT
+  // 10. CUSTOMER LOGOUT
+  // ==========================================================
+
+  const signOutCustomer = useCallback(async (): Promise<void> => {
+    if (customerLogoutRef.current) {
+      return customerLogoutRef.current;
+    }
+
+    customerRequestRef.current?.abort();
+
+    customerRequestRef.current = null;
+
+    const operation = (async () => {
+      try {
+        await logoutBackendSession("/api/auth/logout");
+
+        if (mountedRef.current) {
+          setCustomer(null);
+
+          setCustomerSessionError(null);
+        }
+      } catch {
+        throw new Error(
+          "No hemos podido cerrar tu sesión. Inténtalo de nuevo.",
+        );
+      } finally {
+        if (mountedRef.current) {
+          setIsCustomerLoading(false);
+        }
+      }
+    })();
+
+    customerLogoutRef.current = operation;
+
+    try {
+      await operation;
+    } finally {
+      customerLogoutRef.current = null;
+    }
+  }, []);
+
+  // ==========================================================
+  // 11. GLOBAL APPLICATION LOGOUT
   // ==========================================================
 
   async function signOut(): Promise<void> {
@@ -330,38 +502,33 @@ export function AuthProvider({ children }: AuthProviderProps) {
 
     signingOutRef.current = true;
 
+    customerRequestRef.current?.abort();
+
     adminRequestRef.current?.abort();
+
+    customerRequestRef.current = null;
 
     adminRequestRef.current = null;
 
     const errors: string[] = [];
 
     try {
-      /*
-       * Revoke the backend administrator session.
-       *
-       * The HttpOnly session cookie cannot be
-       * manipulated directly by frontend JavaScript.
-       */
-
-      if (githubAdmin || adminSessionError) {
+      if (
+        customer ||
+        customerSessionError ||
+        customerLogoutRef.current ||
+        isCustomerLoading
+      ) {
         try {
-          const response = await fetch(
-            `${API_BASE_URL}/api/auth/github/logout`,
-            {
-              method: "POST",
-              credentials: "include",
-              cache: "no-store",
-              signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-              headers: {
-                Accept: "application/json",
-              },
-            },
-          );
+          await signOutCustomer();
+        } catch {
+          errors.push("No se ha podido cerrar la sesión de cliente.");
+        }
+      }
 
-          if (!response.ok) {
-            throw new Error("Administrator logout failed.");
-          }
+      if (githubAdmin || adminSessionError || isAdminLoading) {
+        try {
+          await logoutBackendSession("/api/auth/github/logout");
 
           if (mountedRef.current) {
             setGithubAdmin(null);
@@ -369,36 +536,22 @@ export function AuthProvider({ children }: AuthProviderProps) {
             setAdminSessionError(null);
           }
         } catch {
-          errors.push(
-            "No se ha podido cerrar la sesión de administración. Inténtalo de nuevo.",
-          );
+          errors.push("No se ha podido cerrar la sesión de administración.");
         }
       }
 
       /*
-       * Preserve anonymous cart sessions.
+       * IMPORTANT:
        *
-       * Signing out an administrator should not
-       * unnecessarily destroy the guest cart identity.
+       * Do not call supabase.auth.signOut() here.
+       *
+       * Supabase owns the independent shopping cart
+       * identity. Destroying that session could make
+       * the cart unavailable after customer logout.
+       *
+       * Do not clear localStorage or sessionStorage.
+       * Existing checkout recovery data must survive.
        */
-
-      if (session && !session.user.is_anonymous) {
-        try {
-          const { error } = await supabase.auth.signOut({
-            scope: "local",
-          });
-
-          if (error) {
-            throw error;
-          }
-
-          if (mountedRef.current) {
-            setSession(null);
-          }
-        } catch {
-          errors.push("No se ha podido cerrar la sesión local.");
-        }
-      }
 
       if (errors.length > 0) {
         throw new Error(errors.join(" "));
@@ -407,13 +560,15 @@ export function AuthProvider({ children }: AuthProviderProps) {
       signingOutRef.current = false;
 
       if (mountedRef.current) {
+        setIsCustomerLoading(false);
+
         setIsAdminLoading(false);
       }
     }
   }
 
   // ==========================================================
-  // CONTEXT
+  // 12. AUTHENTICATION CONTEXT
   // ==========================================================
 
   return (
@@ -421,14 +576,20 @@ export function AuthProvider({ children }: AuthProviderProps) {
       value={{
         user,
         session,
-        role,
+        customer,
         githubAdmin,
+        role,
+        isCustomer,
         isAdmin,
         isLoading,
+        isCustomerLoading,
         isAnonymous,
         isLoggedIn,
+        customerSessionError,
         adminSessionError,
+        refreshCustomerSession,
         refreshAdminSession,
+        signOutCustomer,
         signOut,
       }}
     >

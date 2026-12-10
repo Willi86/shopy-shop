@@ -85,6 +85,9 @@ export type CheckoutAttemptTransition =
   })
   | (CheckoutAttemptStaleReplacement & {
     status: "stale_replaced";
+  })
+  | (CheckoutAttemptStaleReplacement & {
+    status: "guest_replaced";
   });
 
 type CheckoutAttemptErrorCode =
@@ -669,6 +672,7 @@ function validateTransition(
 
     case "retired":
     case "stale_replaced":
+    case "guest_replaced":
       if ("originalOrderId" in transition) {
         throw new CheckoutAttemptError(
           "INVALID_REPLACEMENT",
@@ -733,7 +737,10 @@ function applyCheckoutTransition(
   const originalOrderId =
     transition.status === "recovered"
       ? transition.originalOrderId.toLowerCase()
-      : transition.status === "stale_replaced"
+      : (
+          transition.status === "stale_replaced" ||
+          transition.status === "guest_replaced"
+        )
         ? (
           alreadyAdopted
             ? existingAttempt.previousOrderId
@@ -842,7 +849,10 @@ function applyCheckoutTransition(
   // ----------------------------------------------------------
 
   if (
-    transition.status === "stale_replaced" &&
+    (
+      transition.status === "stale_replaced" ||
+      transition.status === "guest_replaced"
+    ) &&
     originalOrderId &&
     existingAttempt.previousOrderId?.toLowerCase() ===
       originalOrderId

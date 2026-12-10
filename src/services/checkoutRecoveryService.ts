@@ -70,9 +70,18 @@ export type CheckoutStaleReplacedResult = {
   replacementAttemptId: string;
 };
 
+export type CheckoutGuestReplacedResult = {
+  status: "guest_replaced";
+
+  originalAttemptId: string;
+
+  replacementAttemptId: string;
+};
+
 export type CheckoutRecoveryResult =
   | CheckoutRetiredResult
   | CheckoutStaleReplacedResult
+  | CheckoutGuestReplacedResult
   | CheckoutRecoveredResult
   | CheckoutPaidResult
   | CheckoutRefundedResult;
@@ -323,7 +332,10 @@ function parseRecoveryResponse(
   //
   // ----------------------------------------------------------
 
-  if (payload.status === "stale_replaced") {
+  if (
+    payload.status === "stale_replaced" ||
+    payload.status === "guest_replaced"
+  ) {
     const allowedKeys = new Set([
       "status",
       "originalAttemptId",
@@ -342,7 +354,7 @@ function parseRecoveryResponse(
     }
 
     return {
-      status: "stale_replaced",
+      status: payload.status,
 
       originalAttemptId,
 

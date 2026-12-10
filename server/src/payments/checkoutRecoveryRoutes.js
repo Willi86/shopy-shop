@@ -4,6 +4,10 @@ import { z } from "zod";
 import { requireCartUser } from "../../auth/cartAuth.js";
 
 import {
+  recoverGuestCheckout,
+} from "./guestCheckoutRecovery.js";
+
+import {
   createRecoverableCheckoutToken,
   verifyCheckoutToken,
 } from "./checkoutToken.js";
@@ -985,6 +989,70 @@ export function createCheckoutRecoveryRouter({
 
         if (authorization.tokenHash !== order.checkout_token_hash) {
           return respondUnauthorized(res);
+        }
+
+        // ----------------------------------------------------
+        // F.0 Restricted guest-to-customer recovery
+        // ----------------------------------------------------
+        //
+        // Never expose the original guest order credentials.
+        // Never transfer ownership of the original order.
+        // Only return a customer-bound replacement after
+        // authoritative Stripe expiration and DB validation.
+        //
+        // ----------------------------------------------------
+
+        if (guestToCustomer) {
+          const recovery = await recoverGuestCheckout({
+            stripe,
+
+            paymentDb,
+
+            input: {
+              attemptId,
+
+              cartUserId,
+
+              customerId,
+
+              orderId: order.id,
+
+              checkoutTokenHash: authorization.tokenHash,
+
+              checkoutTokenExpiresAt:
+                order.checkout_token_expires_at,
+            },
+          });
+
+          switch (recovery.status) {
+            case "guest_replaced":
+              return res.status(200).json({
+                status: "guest_replaced",
+
+                originalAttemptId:
+                  recovery.originalAttemptId,
+
+                replacementAttemptId:
+                  recovery.replacementAttemptId,
+              });
+
+            case "unauthorized":
+              return respondUnauthorized(res);
+
+            case "processing":
+              return respondRetirementPending(
+                res,
+                attemptId,
+              );
+
+            case "unavailable":
+              return respondUnavailable(res);
+
+            default:
+              throw new Error(
+                "Invalid guest checkout recovery result",
+              );
+          }
         }
 
         // ----------------------------------------------------

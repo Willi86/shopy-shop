@@ -863,7 +863,8 @@ function CheckoutPage() {
 
         if (
           recovery.status === "retired" ||
-          recovery.status === "stale_replaced"
+          recovery.status === "stale_replaced" ||
+          recovery.status === "guest_replaced"
         ) {
           checkoutAttempt =
             await adoptCheckoutRecovery(
