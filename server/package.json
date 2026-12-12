@@ -10,7 +10,9 @@
   "packageManager": "npm@12.2.3",
   "scripts": {
     "dev": "node --watch src/index.js",
-    "start": "node src/index.js"
+    "start": "node src/index.js",
+    "test": "node --test",
+    "test:payments": "node --test tests/payments"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.120.0",

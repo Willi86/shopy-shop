@@ -2,6 +2,9 @@ import { useCallback, useEffect, useState } from "react";
 
 import { Link, useNavigate } from "react-router";
 
+import { useAuth } from "../features/auth/useAuth";
+import type { Customer } from "../features/auth/authContext";
+
 import {
   formatMoney,
   isCurrency,
@@ -14,12 +17,11 @@ import {
 // 1. CONFIGURATION
 // ============================================================
 
-const API_BASE_URL = import.meta.env.DEV
-  ? (import.meta.env.VITE_API_URL ?? "http://localhost:3001").replace(
-      /\/+$/,
-      "",
-    )
-  : "";
+const API_BASE_URL = (
+  import.meta.env.VITE_API_BASE_URL ||
+  import.meta.env.VITE_API_URL ||
+  (import.meta.env.DEV ? "http://localhost:3001" : "")
+).replace(/\/+$/, "");
 
 const REQUEST_TIMEOUT_MS = 15_000;
 
@@ -41,13 +43,6 @@ const SECTION_CLASS =
 // 2. TYPES
 // ============================================================
 
-type Customer = {
-  id: string;
-  email: string;
-  name: string;
-};
-
-type AccountStatus = "loading" | "authenticated" | "unauthenticated" | "error";
 
 type CustomerOrder = {
   id: string;
@@ -69,19 +64,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function isCustomer(value: unknown): value is Customer {
-  if (!isRecord(value)) {
-    return false;
-  }
-
-  return (
-    typeof value.id === "string" &&
-    value.id.trim().length > 0 &&
-    typeof value.email === "string" &&
-    value.email.trim().length > 0 &&
-    typeof value.name === "string"
-  );
-}
 
 function isCustomerOrder(value: unknown): value is CustomerOrder {
   if (!isRecord(value)) {
@@ -291,8 +273,30 @@ function AccountSkeleton() {
 // 7. ACCOUNT NOTICE COMPONENT
 // ============================================================
 
-function AccountNotice({ status }: { status: "unauthenticated" | "error" }) {
+function AccountNotice({
+  status,
+  onRetry,
+}: {
+  status: "unauthenticated" | "error";
+  onRetry?: () => Promise<void>;
+}) {
   const isError = status === "error";
+
+  const [isRetrying, setIsRetrying] = useState(false);
+
+  async function handleRetry() {
+    if (!onRetry || isRetrying) {
+      return;
+    }
+
+    setIsRetrying(true);
+
+    try {
+      await onRetry();
+    } finally {
+      setIsRetrying(false);
+    }
+  }
 
   return (
     <main className="min-h-[70vh] bg-[#FAF5F2] px-4 py-12 sm:px-6 sm:py-20">
@@ -349,10 +353,14 @@ function AccountNotice({ status }: { status: "unauthenticated" | "error" }) {
           {isError ? (
             <button
               type="button"
-              onClick={() => window.location.reload()}
+              onClick={() => void handleRetry()}
+              disabled={isRetrying || !onRetry}
+              aria-busy={isRetrying}
               className={`${PRIMARY_BUTTON} w-full`}
             >
-              Volver a intentarlo
+              {isRetrying
+                ? "Comprobando sesión..."
+                : "Volver a intentarlo"}
             </button>
           ) : (
             <Link to="/login" className={`${PRIMARY_BUTTON} w-full`}>
@@ -446,118 +454,94 @@ function CustomerOrderCard({ order }: { order: CustomerOrder }) {
 // ============================================================
 
 function MyAccountPage() {
+  const {
+    customer,
+    isCustomerLoading,
+    customerSessionError,
+    refreshCustomerSession,
+  } = useAuth();
+
+  if (isCustomerLoading) {
+    return <AccountSkeleton />;
+  }
+
+  if (customerSessionError) {
+    return (
+      <AccountNotice
+        status="error"
+        onRetry={refreshCustomerSession}
+      />
+    );
+  }
+
+  if (!customer) {
+    return <AccountNotice status="unauthenticated" />;
+  }
+
+  /*
+   * A separate component instance is created for each
+   * verified customer identity.
+   *
+   * Order history and pending requests cannot survive
+   * a customer identity change.
+   */
+
+  return (
+    <AuthenticatedAccount
+      key={customer.id}
+      customer={customer}
+    />
+  );
+}
+
+// ============================================================
+// 10. AUTHENTICATED CUSTOMER DATA
+// ============================================================
+
+function AuthenticatedAccount({
+  customer,
+}: {
+  customer: Customer;
+}) {
   const navigate = useNavigate();
 
-  const [customer, setCustomer] = useState<Customer | null>(null);
-
-  const [status, setStatus] = useState<AccountStatus>("loading");
+  const {
+    refreshCustomerSession,
+    signOutCustomer,
+  } = useAuth();
 
   const [orders, setOrders] = useState<CustomerOrder[]>([]);
 
-  const [ordersStatus, setOrdersStatus] = useState<OrdersStatus>("loading");
+  const [ordersStatus, setOrdersStatus] =
+    useState<OrdersStatus>("loading");
 
   const [reloadKey, setReloadKey] = useState(0);
 
   const [isLoggingOut, setIsLoggingOut] = useState(false);
 
-  const [logoutError, setLogoutError] = useState<string | null>(null);
+  const [logoutError, setLogoutError] =
+    useState<string | null>(null);
 
-  const customerId = customer?.id;
+  const customerId = customer.id;
 
   // ----------------------------------------------------------
   // A. Retry order history
   // ----------------------------------------------------------
 
   const retryOrders = useCallback(() => {
+    setOrders([]);
+
     setOrdersStatus("loading");
 
     setReloadKey((current) => current + 1);
   }, []);
 
   // ----------------------------------------------------------
-  // B. Load authenticated customer
+  // B. Load authenticated customer orders
   // ----------------------------------------------------------
 
   useEffect(() => {
-    const controller = new AbortController();
-
-    const { signal } = controller;
-
-    async function loadCustomer() {
-      try {
-        const response = await fetch(`${API_BASE_URL}/api/auth/me`, {
-          method: "GET",
-
-          credentials: "include",
-
-          cache: "no-store",
-
-          headers: {
-            Accept: "application/json",
-          },
-
-          signal: AbortSignal.any([
-            signal,
-
-            AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-          ]),
-        });
-
-        if (signal.aborted) {
-          return;
-        }
-
-        if (response.status === 401) {
-          setCustomer(null);
-
-          setStatus("unauthenticated");
-
-          return;
-        }
-
-        if (!response.ok) {
-          throw new Error("Customer account unavailable");
-        }
-
-        const data = await readJson(response);
-
-        if (signal.aborted) {
-          return;
-        }
-
-        if (!isCustomer(data)) {
-          throw new Error("Invalid customer response");
-        }
-
-        setCustomer(data);
-
-        setStatus("authenticated");
-      } catch {
-        if (signal.aborted) {
-          return;
-        }
-
-        setCustomer(null);
-
-        setOrders([]);
-
-        setStatus("error");
-      }
-    }
-
-    void loadCustomer();
-
-    return () => {
-      controller.abort();
-    };
-  }, []);
-
-  // ----------------------------------------------------------
-  // C. Load authenticated customer orders
-  // ----------------------------------------------------------
-
-  useEffect(() => {
-    if (status !== "authenticated" || !customerId || isLoggingOut) {
+    if (isLoggingOut) {
       return;
     }
 
@@ -582,7 +566,6 @@ function MyAccountPage() {
 
             signal: AbortSignal.any([
               signal,
-
               AbortSignal.timeout(REQUEST_TIMEOUT_MS),
             ]),
           },
@@ -592,12 +575,22 @@ function MyAccountPage() {
           return;
         }
 
-        if (response.status === 401) {
-          setCustomer(null);
-
+        if (
+          response.status === 401 ||
+          response.status === 403
+        ) {
           setOrders([]);
 
-          setStatus("unauthenticated");
+          setOrdersStatus("error");
+
+          /*
+           * Revalidate the shared authentication state.
+           *
+           * Do not assume that a failed order request
+           * automatically means the session has expired.
+           */
+
+          await refreshCustomerSession();
 
           return;
         }
@@ -633,10 +626,15 @@ function MyAccountPage() {
     return () => {
       controller.abort();
     };
-  }, [status, customerId, reloadKey, isLoggingOut]);
+  }, [
+    customerId,
+    reloadKey,
+    isLoggingOut,
+    refreshCustomerSession,
+  ]);
 
   // ----------------------------------------------------------
-  // D. Secure customer logout
+  // C. Centralized customer logout
   // ----------------------------------------------------------
 
   async function handleLogout() {
@@ -648,56 +646,32 @@ function MyAccountPage() {
 
     setLogoutError(null);
 
+    setOrders([]);
+
+    setOrdersStatus("loading");
+
     try {
-      const response = await fetch(`${API_BASE_URL}/api/auth/logout`, {
-        method: "POST",
+      /*
+       * The provider owns the customer session.
+       *
+       * This updates the header and every other
+       * authentication consumer automatically.
+       *
+       * The Supabase cart session is preserved.
+       */
 
-        credentials: "include",
+      await signOutCustomer();
 
-        cache: "no-store",
-
-        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-      });
-
-      if (!response.ok && response.status !== 401) {
-        throw new Error("Customer logout failed");
-      }
-
-      // Clear customer data only after the backend
-      // confirms logout or reports no active session.
-
-      setCustomer(null);
-
-      setOrders([]);
-
-      setOrdersStatus("loading");
-
-      setStatus("unauthenticated");
-
-      await navigate("/login", {
+      await navigate("/", {
         replace: true,
       });
     } catch {
-      setLogoutError("No hemos podido cerrar tu sesión. Inténtalo de nuevo.");
+      setLogoutError(
+        "No hemos podido cerrar tu sesión. Inténtalo de nuevo.",
+      );
     } finally {
       setIsLoggingOut(false);
     }
-  }
-
-  // ==========================================================
-  // 10. ACCOUNT STATES
-  // ==========================================================
-
-  if (status === "loading") {
-    return <AccountSkeleton />;
-  }
-
-  if (status === "unauthenticated") {
-    return <AccountNotice status="unauthenticated" />;
-  }
-
-  if (status === "error" || !customer) {
-    return <AccountNotice status="error" />;
   }
 
   // ==========================================================

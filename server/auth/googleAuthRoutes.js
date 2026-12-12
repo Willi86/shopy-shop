@@ -228,6 +228,7 @@ router.get("/google", (req, res) => {
     googleUrl.searchParams.set("redirect_uri", config.callbackUrl);
     googleUrl.searchParams.set("response_type", "code");
     googleUrl.searchParams.set("scope", "openid email profile");
+    googleUrl.searchParams.set("prompt", "select_account");
     googleUrl.searchParams.set("state", state);
 
     return res.redirect(googleUrl.toString());

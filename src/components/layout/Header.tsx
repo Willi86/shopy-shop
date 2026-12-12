@@ -41,7 +41,34 @@ function Header() {
 
   const { categories, collections, isLoading: isCatalogLoading } = useCatalog();
 
-  const { user, role, isLoading, isLoggedIn, signOut } = useAuth();
+  const {
+    customer,
+    githubAdmin,
+    isAdmin,
+    isCustomer,
+    isLoading,
+    isLoggedIn,
+    signOut,
+    signOutCustomer,
+  } = useAuth();
+
+  const accountPath = isCustomer
+    ? "/my-account"
+    : isAdmin
+      ? "/admin"
+      : "/login";
+
+  const accountLabel = isCustomer
+    ? "Mi cuenta"
+    : isAdmin
+      ? "Administración"
+      : "Iniciar sesión";
+
+  const accountName =
+    customer?.name.trim() ||
+    customer?.email ||
+    githubAdmin?.login ||
+    accountLabel;
 
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
 
@@ -82,10 +109,14 @@ function Header() {
     setSignOutError(null);
 
     try {
-      await signOut();
+      if (isCustomer) {
+        await signOutCustomer();
+      } else {
+        await signOut();
+      }
 
       closeMobileMenu();
-      navigate("/");
+      navigate("/", { replace: true });
     } catch {
       setSignOutError("No hemos podido cerrar tu sesión. Inténtalo de nuevo.");
     } finally {
@@ -196,12 +227,21 @@ function Header() {
         {/* Account and cart actions */}
 
         <div className="flex shrink-0 items-center gap-1 sm:gap-3">
-          {!isLoading && !isLoggedIn && (
+          {isLoading ? (
+            <div
+              role="status"
+              aria-label="Comprobando sesión"
+              className="flex size-11 shrink-0 items-center justify-center rounded-full"
+            >
+              <span className="size-5 animate-pulse rounded-full bg-[#CDB5B1]/40 motion-reduce:animate-none" />
+            </div>
+          ) : (
             <NavLink
-              to="/login"
-              aria-label="Iniciar sesión"
+              to={accountPath}
+              aria-label={accountLabel}
+              title={accountLabel}
               onClick={closeMobileMenu}
-              className={`flex size-11 items-center justify-center gap-2 rounded-full transition-colors hover:bg-[#CDB5B1]/25 sm:w-auto sm:px-3 ${focusClass}`}
+              className={`relative flex size-11 shrink-0 items-center justify-center gap-2 rounded-full transition-colors hover:bg-[#CDB5B1]/25 sm:w-auto sm:px-3 ${focusClass}`}
             >
               <svg
                 aria-hidden="true"
@@ -218,35 +258,30 @@ function Header() {
                 <path d="M4.5 21v-2a7.5 7.5 0 0 1 15 0v2" />
               </svg>
 
-              <span className="hidden text-sm font-medium xl:block">
-                Mi cuenta
+              {isLoggedIn && (
+                <span
+                  aria-hidden="true"
+                  className="absolute right-1 top-1 size-2.5 rounded-full border-2 border-[#FAF5F2] bg-[#557A60]"
+                />
+              )}
+
+              <span className="hidden max-w-32 truncate text-sm font-medium xl:block">
+                {isLoggedIn ? accountName : "Mi cuenta"}
               </span>
             </NavLink>
           )}
 
-          {!isLoading && isLoggedIn && user && (
-            <div className="hidden items-center gap-3 lg:flex">
-              <div className="hidden text-right xl:block">
-                <p className="max-w-40 truncate text-xs font-medium">
-                  {user.email ?? "Mi cuenta"}
-                </p>
-
-                <p className="mt-0.5 text-xs text-[#3A3531]/60">
-                  {role === "admin" ? "Administrador" : "Cliente"}
-                </p>
-              </div>
-
-              <button
-                type="button"
-                disabled={isSigningOut}
-                onClick={() => {
-                  void handleSignOut();
-                }}
-                className={`rounded-full border border-[#3A3531]/15 px-4 py-2.5 text-xs font-medium transition-colors hover:bg-[#CDB5B1]/25 disabled:opacity-50 ${focusClass}`}
-              >
-                {isSigningOut ? "Cerrando..." : "Cerrar sesión"}
-              </button>
-            </div>
+          {!isLoading && isLoggedIn && (
+            <button
+              type="button"
+              disabled={isSigningOut}
+              onClick={() => {
+                void handleSignOut();
+              }}
+              className={`hidden min-h-11 rounded-full border border-[#3A3531]/15 px-4 py-2.5 text-xs font-medium transition-colors hover:bg-[#CDB5B1]/25 disabled:cursor-not-allowed disabled:opacity-50 lg:inline-flex lg:items-center ${focusClass}`}
+            >
+              {isSigningOut ? "Cerrando..." : "Cerrar sesión"}
+            </button>
           )}
 
           {/* Shopping bag */}
@@ -385,7 +420,7 @@ function Header() {
           DESKTOP ADMIN NAVIGATION
       ==================================================== */}
 
-      {isLoggedIn && role === "admin" && (
+      {isAdmin && (
         <nav
           aria-label="Administración"
           className="hidden items-center justify-center gap-6 border-t border-[#3A3531]/5 bg-[#C7D0C5]/30 px-6 py-2 lg:flex"
@@ -523,7 +558,7 @@ function Header() {
 
           {/* Mobile administration */}
 
-          {isLoggedIn && role === "admin" && (
+          {isAdmin && (
             <section className="mt-6 border-t border-[#3A3531]/10 pt-5">
               <h2 className="mb-3 px-4 text-[11px] font-semibold uppercase tracking-[0.18em] text-[#3A3531]/60">
                 Administración
@@ -562,15 +597,24 @@ function Header() {
 
           {!isLoading && (
             <section className="mt-6 border-t border-[#3A3531]/10 pt-5">
-              {isLoggedIn && user ? (
+              {isLoggedIn ? (
                 <div className="space-y-4 rounded-2xl bg-[#CDB5B1]/15 p-4">
                   <div>
                     <p className="text-xs text-[#3A3531]/60">Sesión iniciada</p>
 
                     <p className="mt-1 break-all text-sm font-medium">
-                      {user.email ?? "Mi cuenta"}
+                      {accountName}
                     </p>
                   </div>
+
+                  <NavLink
+                    to={accountPath}
+                    onClick={closeMobileMenu}
+                    className={`flex min-h-12 w-full items-center justify-between rounded-xl bg-[#FAF5F2] px-4 py-3 text-sm font-medium transition-colors hover:bg-white ${focusClass}`}
+                  >
+                    {accountLabel}
+                    <span aria-hidden="true">›</span>
+                  </NavLink>
 
                   <button
                     type="button"

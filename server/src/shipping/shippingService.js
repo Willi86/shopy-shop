@@ -13,20 +13,47 @@ import {
 const shippingMethodSchema = z.enum(["home", "pickup"]);
 
 // ============================================================
-// 2. DEVELOPMENT SHIPPING PROTECTION
+// 2. SIMULATED SHIPPING PROTECTION
 // ============================================================
 
 function isProductionEnvironment() {
   return (
     process.env.NODE_ENV === "production" ||
-    process.env.VERCEL_ENV === "production"
+    process.env.VERCEL_ENV === "production" ||
+    Boolean(process.env.VERCEL)
   );
 }
 
+function isStripeTestMode() {
+  const stripeSecretKey = process.env.STRIPE_SECRET_KEY?.trim() ?? "";
+
+  return /^(?:sk|rk)_test_[a-zA-Z0-9]+$/.test(stripeSecretKey);
+}
+
+function isMockShippingExplicitlyEnabled() {
+  return process.env.ALLOW_MOCK_SHIPPING === "true";
+}
+
 function assertDevelopmentShipping() {
-  if (isProductionEnvironment()) {
+  // Local development retains its existing shipping behaviour.
+
+  if (!isProductionEnvironment()) {
+    return;
+  }
+
+  // Deployed environments must explicitly enable mock shipping.
+
+  if (!isMockShippingExplicitlyEnabled()) {
     throw new CommerceConfigurationError(
-      "Mock shipping is not available in production",
+      "Mock shipping is not enabled in this environment",
+    );
+  }
+
+  // Never allow simulated shipping with live Stripe payments.
+
+  if (!isStripeTestMode()) {
+    throw new CommerceConfigurationError(
+      "Mock shipping requires Stripe test mode",
     );
   }
 }
@@ -60,7 +87,7 @@ export function getSpanishDeliveryZone(postalCode) {
 }
 
 // ============================================================
-// 4. DEVELOPMENT DELIVERY ESTIMATE
+// 4. SIMULATED DELIVERY ESTIMATE
 // ============================================================
 
 function createMockDeliveryEstimate() {
@@ -129,8 +156,7 @@ export function createShippingService({ paymentDb }) {
   // ==========================================================
 
   function getAvailableMethods(settings, zone) {
-    // Development shipping currently supports
-    // mainland Spain only.
+    // Simulated shipping currently supports mainland Spain only.
 
     if (settings.marketCountry !== "ES" || zone !== "mainland") {
       return [];

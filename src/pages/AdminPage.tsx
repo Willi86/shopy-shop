@@ -286,7 +286,7 @@ function StatusCard({
 // ============================================================
 
 function AdminPage() {
-  const { user, role } = useAuth();
+  const { githubAdmin, isAdmin } = useAuth();
 
   const { showToast } = useToast();
 
@@ -603,7 +603,7 @@ function AdminPage() {
           </p>
 
           <p className="mt-2 break-all text-xs text-stone-500">
-            {user?.email ? `Sesión: ${user.email}` : "Sesión de administrador"}
+            {githubAdmin?.login ? `Sesión: ${githubAdmin.login}` : "Sesión de administrador"}
           </p>
         </div>
 
@@ -625,7 +625,7 @@ function AdminPage() {
             Actualizar
           </button>
 
-          {role === "admin" && (
+          {isAdmin && (
             <span className="rounded-full bg-stone-100 px-3 py-1.5 text-xs font-semibold text-stone-700">
               Administrador
             </span>

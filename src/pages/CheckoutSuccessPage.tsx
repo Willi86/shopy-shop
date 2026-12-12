@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 
 import { Link, useNavigate, useSearchParams } from "react-router";
 
-import { formatMoney, STORE_CURRENCY } from "../lib/commerce";
+import OrderConfirmationCard from "../components/checkout/OrderConfirmationCard";
 
 import { useCart } from "../features/cart/useCart";
 
@@ -28,14 +28,16 @@ import { completeCheckoutAttempt } from "../services/checkoutAttemptService";
 
 const VERIFICATION_INTERVAL_MS = 2500;
 
-const MAX_VERIFICATION_ATTEMPTS = 24;
+const MAX_VERIFICATION_ATTEMPTS = 8;
+
+const MAX_VERIFICATION_DURATION_MS = 60_000;
 
 const REQUEST_TIMEOUT_MS = 30_000;
 
 const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-const SESSION_ID_PATTERN = /^cs_test_[a-zA-Z0-9]+$/;
+const SESSION_ID_PATTERN = /^cs_test_[a-zA-Z0-9_]+$/;
 
 // ============================================================
 // 2. TYPES
@@ -238,151 +240,16 @@ function LoadingConfirmation({ existingOrder }: { existingOrder: boolean }) {
 // 7. CONFIRMED ORDER
 // ============================================================
 
-function ConfirmedOrder({ order }: { order: OrderConfirmation }) {
-  const isPaid = order.paymentStatus === "paid";
-
-  const isRefunded = order.paymentStatus === "refunded";
-
-  const isCancelled = order.orderStatus === "cancelled";
-
-  const title = isRefunded
-    ? "Tu reembolso"
-    : isCancelled
-      ? "Tu pedido ha sido cancelado"
-      : isPaid
-        ? "¡Gracias por tu pedido!"
-        : "Tu pedido";
-
-  const description = isRefunded
-    ? "El importe de tu pedido ha sido reembolsado."
-    : isCancelled
-      ? "Tu pedido ha sido cancelado. Si tienes alguna pregunta, estamos aquí para ayudarte."
-      : isPaid
-        ? "Tu pedido está confirmado. Estamos deseando prepararlo para ti."
-        : "Se ha realizado un reembolso parcial del importe de tu pedido.";
-
-  const paymentLabel = isRefunded
-    ? "Reembolsado"
-    : isPaid
-      ? "Confirmado"
-      : "Reembolso parcial";
-
-  const showSuccessIcon = isPaid && !isCancelled;
-
+function ConfirmedOrder({
+  order,
+}: {
+  order: OrderConfirmation;
+}) {
   return (
-    <ConfirmationLayout>
-      <div
-        aria-hidden="true"
-        className={`mx-auto mt-8 flex size-20 items-center justify-center rounded-full ${
-          showSuccessIcon
-            ? "bg-[#C7D0C5] text-[#3A3531]"
-            : "bg-[#E8DDD6] text-[#756B65]"
-        }`}
-      >
-        {showSuccessIcon ? (
-          <svg
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="1.5"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-            className="size-10"
-          >
-            <path d="m5 12 4 4L19 6" />
-          </svg>
-        ) : (
-          <svg
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="1.5"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-            className="size-9"
-          >
-            <path d="M7 7h10" />
-
-            <path d="M7 12h10" />
-
-            <path d="M7 17h6" />
-
-            <rect x="3" y="3" width="18" height="18" rx="3" />
-          </svg>
-        )}
-      </div>
-
-      <h1 className="mt-7 text-3xl font-medium tracking-tight text-[#3A3531] sm:text-4xl">
-        {title}
-      </h1>
-
-      <p className="mx-auto mt-4 max-w-sm text-sm leading-7 text-[#756B65] sm:text-base">
-        {description}
-      </p>
-
-      {/* Order summary */}
-
-      <div className="mt-9 rounded-2xl border border-[#E8DDD6] bg-[#FAF5F2]/60 p-5 text-left sm:p-6">
-        <dl>
-          <div>
-            <dt className="text-xs font-medium uppercase tracking-wider text-[#756B65]">
-              Referencia del pedido
-            </dt>
-
-            <dd className="mt-2 break-all text-sm font-medium leading-6 text-[#3A3531]">
-              {order.orderId}
-            </dd>
-          </div>
-
-          <div className="mt-5 flex flex-wrap items-center justify-between gap-3 border-t border-[#E8DDD6] pt-5">
-            <dt className="text-sm font-medium text-[#3A3531]">
-              {isPaid ? "Total del pedido" : "Importe original"}
-            </dt>
-
-            <dd className="whitespace-nowrap text-xl font-semibold tabular-nums text-[#3A3531]">
-              {formatMoney(order.amount, STORE_CURRENCY)}
-            </dd>
-          </div>
-
-          <div className="mt-4 flex flex-wrap items-center justify-between gap-3">
-            <dt className="text-sm text-[#756B65]">Estado del pago</dt>
-
-            <dd
-              className={`flex items-center gap-2 text-sm font-medium ${
-                isPaid ? "text-[#52735B]" : "text-[#756B65]"
-              }`}
-            >
-              {isPaid && (
-                <svg
-                  aria-hidden="true"
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  strokeWidth="2"
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                  className="size-4"
-                >
-                  <path d="m5 12 4 4L19 6" />
-                </svg>
-              )}
-
-              {paymentLabel}
-            </dd>
-          </div>
-        </dl>
-      </div>
-
-      <div className="mt-8">
-        <ContinueShoppingLink />
-      </div>
-
-      <SupportLink />
-
-      <p className="mt-8 border-t border-[#E8DDD6] pt-6 text-xs leading-6 tracking-wide text-[#756B65]">
-        Gracias por confiar en SururHome.
-      </p>
-    </ConfirmationLayout>
+    <OrderConfirmationCard
+      key={order.orderId}
+      order={order}
+    />
   );
 }
 
@@ -393,10 +260,13 @@ function ConfirmedOrder({ order }: { order: OrderConfirmation }) {
 function OrderNotice({
   status,
   orderId,
+  onRetry,
 }: {
   status: "pending" | "unavailable" | "unsuccessful";
 
   orderId?: string;
+
+  onRetry?: () => void;
 }) {
   const content = {
     pending: {
@@ -470,10 +340,27 @@ function OrderNotice({
           >
             Volver al carrito
           </Link>
+        ) : onRetry ? (
+          <button
+            type="button"
+            onClick={onRetry}
+            className="flex min-h-13 w-full items-center justify-center rounded-xl bg-[#3A3531] px-6 py-3.5 text-sm font-semibold text-white transition-colors hover:bg-[#514943] focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[#3A3531]"
+          >
+            Comprobar estado
+          </button>
         ) : (
           <ContinueShoppingLink />
         )}
       </div>
+
+      {onRetry && status !== "unsuccessful" && (
+        <Link
+          to="/products"
+          className="mt-4 inline-block text-sm text-[#756B65] underline underline-offset-4"
+        >
+          Seguir comprando
+        </Link>
+      )}
 
       <SupportLink />
     </ConfirmationLayout>
@@ -497,6 +384,9 @@ function OrderVerification({ source }: { source: ConfirmationSource }) {
     status: "loading",
   });
 
+  const [verificationRevision, setVerificationRevision] =
+    useState(0);
+
   const sourceType = source.type;
 
   const sourceId = source.id;
@@ -513,6 +403,8 @@ function OrderVerification({ source }: { source: ConfirmationSource }) {
     const controller = new AbortController();
 
     const { signal } = controller;
+
+    const verificationStartedAt = Date.now();
 
     let knownOrderId: string | undefined =
       sourceType === "order" ? sourceId : undefined;
@@ -646,16 +538,35 @@ function OrderVerification({ source }: { source: ConfirmationSource }) {
 
         let receivedPendingStatus = false;
 
-        for (let attempt = 0; attempt < MAX_VERIFICATION_ATTEMPTS; attempt++) {
+        for (
+          let attempt = 0;
+          attempt < MAX_VERIFICATION_ATTEMPTS &&
+          Date.now() - verificationStartedAt <
+            MAX_VERIFICATION_DURATION_MS;
+          attempt++
+        ) {
           if (signal.aborted) {
             return;
           }
 
           try {
+            const remainingTime =
+              MAX_VERIFICATION_DURATION_MS -
+              (Date.now() - verificationStartedAt);
+
+            if (remainingTime <= 0) {
+              break;
+            }
+
             const requestSignal = AbortSignal.any([
               signal,
 
-              AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+              AbortSignal.timeout(
+                Math.min(
+                  REQUEST_TIMEOUT_MS,
+                  remainingTime,
+                ),
+              ),
             ]);
 
             const payment = await getStripeCheckoutStatus(
@@ -739,11 +650,56 @@ function OrderVerification({ source }: { source: ConfirmationSource }) {
               payment.status === "refunded" ||
               payment.status === "partially_refunded"
             ) {
-              setState({
-                status: "unavailable",
+              let order: OrderConfirmation;
 
-                orderId: payment.orderId,
-              });
+              try {
+                order = await getOrderConfirmation(
+                  authorizedOrderId,
+                  signal,
+                );
+              } catch (error) {
+                if (
+                  !(error instanceof OrderConfirmationError) ||
+                  (
+                    error.statusCode !== 401 &&
+                    error.statusCode !== 403
+                  )
+                ) {
+                  throw error;
+                }
+
+                await createOrderAccess(
+                  authorizedOrderId,
+                  authorization.checkoutToken,
+                  signal,
+                );
+
+                order = await getOrderConfirmation(
+                  authorizedOrderId,
+                  signal,
+                );
+              }
+
+              if (signal.aborted) {
+                return;
+              }
+
+              if (
+                order.orderId !== authorizedOrderId ||
+                (
+                  order.paymentStatus !== "refunded" &&
+                  order.paymentStatus !== "partially_refunded"
+                )
+              ) {
+                throw new Error(
+                  "Refund confirmation mismatch",
+                );
+              }
+
+              await openConfirmation(
+                sessionId,
+                order,
+              );
 
               return;
             }
@@ -822,7 +778,11 @@ function OrderVerification({ source }: { source: ConfirmationSource }) {
     return () => {
       controller.abort();
     };
-  }, [sourceType, sourceId]);
+  }, [
+    sourceType,
+    sourceId,
+    verificationRevision,
+  ]);
 
   // ==========================================================
   // 10. RENDER CURRENT STATE
@@ -836,7 +796,25 @@ function OrderVerification({ source }: { source: ConfirmationSource }) {
     return <ConfirmedOrder order={state.order} />;
   }
 
-  return <OrderNotice status={state.status} orderId={state.orderId} />;
+  return (
+    <OrderNotice
+      status={state.status}
+      orderId={state.orderId}
+      onRetry={
+        state.status !== "unsuccessful"
+          ? () => {
+              setState({
+                status: "loading",
+              });
+
+              setVerificationRevision(
+                (current) => current + 1,
+              );
+            }
+          : undefined
+      }
+    />
+  );
 }
 
 // ============================================================

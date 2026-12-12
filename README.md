@@ -1,8 +1,21 @@
 # Shopy Shop – E-handel med externa integrationer
 
-Shopy Shop är en e-handelsapplikation utvecklad som en del av utbildningen Systemutvecklare vid Medieinstitutet.
+Shopy Shop, vidareutvecklad under namnet SururHome, är en e-handelsapplikation utvecklad som en del av utbildningen Systemutvecklare vid Medieinstitutet.
 
-Projektet bygger på en befintlig webbshop som har vidareutvecklats med externa tjänster för produktimport, produktsökning, betalningar, frakt och molnlagring av produktbilder.
+Projektet bygger på en befintlig webbshop som har vidareutvecklats med externa tjänster för produktimport, produktsökning, betalningar, frakt, autentisering, e-post och molnlagring av produktbilder.
+
+Projektets långsiktiga mål är att skapa en säker, modulär och återanvändbar e-handelsplattform.
+
+## Deployment
+
+- **Webbshop:** https://shopy-shop-gamma.vercel.app
+- **Backend:** https://shopy-shop-q2q6.vercel.app
+- **Health endpoint:** https://shopy-shop-q2q6.vercel.app/api/health
+- **GitHub:** https://github.com/Willi86/shopy-shop
+
+Frontend och backend är driftsatta separat på Vercel.
+
+Applikationen använder Stripe i testläge. Inga riktiga pengar används vid betalningar.
 
 ## Teknikstack
 
@@ -10,95 +23,225 @@ Projektet bygger på en befintlig webbshop som har vidareutvecklats med externa 
 
 - React
 - TypeScript
-- Vite
+- Vite 8
 - CSS
+- Responsivt användargränssnitt
 
 ### Backend
 
-- Node.js
-- Express
-- JavaScript
+- Node.js 26
+- Express 5
+- JavaScript med ES Modules
 - REST API
+- Zod för datavalidering
+- Jose för JWT-verifiering
+- Node.js inbyggda testramverk
 
 ### Databas och externa tjänster
 
 - Supabase – PostgreSQL och Storage
 - Algolia – produktsökning
 - Stripe – betalningar i testläge
-- Externt leverantörs-API – produktimport via CSV och XML
-- Serverbaserad fraktintegration (mock)
+- Google OAuth 2.0 och OpenID Connect – kundautentisering
+- GitHub OAuth – administratörsautentisering
+- Resend – transaktionell e-post
+- Cloudflare Turnstile – skydd mot automatiserade förfrågningar
+- Externt leverantörs-API – CSV- och XML-import
+- Serverbaserad fraktintegration med mock-data
+- Supabase Cron och pg_net – schemalagda bakgrundsuppgifter
+- Supabase Vault – säker lagring av schemaläggarens autentiseringshemlighet
+- Vercel – hosting och serverless-funktioner
 
-## Projektets funktioner
+## Arkitektur
 
-### Produktimport – Labb 1
+```mermaid
+flowchart TD
+    Customer[Kundens webbläsare]
+    Frontend[React och TypeScript]
+    Backend[Express REST API]
+    Database[(Supabase PostgreSQL)]
+    Storage[Supabase Storage]
+    Stripe[Stripe Checkout]
+    Google[Google OAuth]
+    GitHub[GitHub OAuth]
+    Algolia[Algolia]
+    Resend[Resend]
+    Supplier[Leverantörs-API]
+    Cron[Supabase Cron]
+
+    Customer --> Frontend
+    Frontend --> Backend
+    Backend --> Database
+    Backend --> Storage
+    Backend --> Stripe
+    Backend --> Google
+    Backend --> GitHub
+    Backend --> Algolia
+    Backend --> Resend
+    Backend --> Supplier
+    Stripe -->|Signerad webhook| Backend
+    Cron -->|Autentiserat HTTP-anrop| Backend
+```
+
+Frontend kommunicerar huvudsakligen med externa tjänster genom Express-backend.
+
+Publika Supabase-uppgifter kan användas i frontend för funktioner som omfattas av databasens behörighetsregler. Privilegierade databasoperationer och hemliga API-nycklar hanteras på backend.
+
+I den driftsatta miljön används Vercel-rewrites för att dirigera frontendens `/api`-anrop till backend. Detta möjliggör autentisering och API-kommunikation genom webbshoppens egen domän.
+
+---
+
+# Inlämningsuppgift 1 – Integrera shoppen med omvärlden
+
+## Labb 1 – Produktimport
 
 Administratören kan importera produktdata från en extern leverantör.
 
 Importen stöder:
 
-- CSV och XML
-- Validering av produktdata
-- Hantering av felaktiga poster
-- Mappning till den egna produktmodellen
-- Uppdatering av befintliga produkter
-- Rapportering av importresultat
+- CSV och XML.
+- Validering av produktdata.
+- Hantering av felaktiga poster.
+- Mappning till den egna produktmodellen.
+- Uppdatering av befintliga produkter.
+- Rapportering av importresultat.
 
 Produkterna lagras i Supabase.
 
-### Produktsökning – Labb 2
+Importlogiken är separerad från användargränssnittet för att underlätta framtida integrationer med andra leverantörer.
+
+## Labb 2 – Produktsökning
 
 Webbshoppen använder Algolia för produktsökning.
 
-Sökningen sker genom det egna Express-API:et. Detta gör att applikationen kan kontrollera och validera sökparametrar innan förfrågan skickas vidare.
+Sökningen sker genom Express-API:et. Backend kontrollerar och validerar sökparametrar innan förfrågningar skickas vidare till Algolia.
 
-Integrationen stödjer fritextsökning och paginering.
+Integrationen stöder fritextsökning och paginering.
 
-### Stripe Checkout – Labb 3
+Genom att separera söklogiken från frontend kan söktjänsten vidareutvecklas utan omfattande förändringar i användargränssnittet.
+
+## Labb 3 – Stripe Checkout
 
 Stripe används för betalningar i testläge.
 
-Betalningsflödet:
+### Betalningsflöde
 
 1. Kunden lägger produkter i varukorgen.
 2. Backend validerar beställningen.
-3. En obetald order registreras.
-4. Backend skapar en Stripe Checkout-session.
-5. Kunden skickas till Stripe för betalning.
-6. Stripe skickar en signerad webhook till backend.
-7. Backend verifierar betalningen.
-8. Ordern markeras som betald.
-9. Produkternas lagersaldo uppdateras.
-10. Kunden ser beställningens betalningsstatus.
+3. Produktpriser, antal och frakt kontrolleras på servern.
+4. En obetald order registreras.
+5. Backend skapar en Stripe Checkout-session.
+6. Kunden skickas till Stripe för betalning.
+7. Stripe skickar en signerad webhook till backend.
+8. Backend verifierar betalningen och dess koppling till ordern.
+9. Ordern markeras som betald.
+10. Produkternas lagersaldo uppdateras.
+11. Varukorgen slutförs.
+12. En orderbekräftelse registreras för e-postutskick.
+13. Kunden kan se beställningen och dess betalningsstatus.
 
-Betalningslogiken är utformad så att samma order inte behandlas som en ny betalning flera gånger.
+Betalningsstatus bestäms inte av webbläsaren.
 
-#### Genomförda betalningstester
+Backend verifierar betalningsinformationen mot Stripe och kontrollerar bland annat orderreferens, sessionsägarskap, valuta och belopp.
 
-Följande har verifierats lokalt:
+### Webhook-händelser
 
-- En Checkout-session skapas med status `open`.
-- En lyckad betalning ändrar sessionen till `complete`.
-- Ordern ändras till `paid`.
-- Lageravdrag registreras.
-- En nekad kortbetalning lämnar ordern obetald.
-- Kunden kan försöka betala igen med ett annat kort.
-- En utgången Checkout-session registreras som `expired`.
-- Upprepad betalningsbehandling ger `already_paid`.
-- En upprepad behandling minskar inte lagersaldot igen.
+Den driftsatta backendmiljön tar emot följande Stripe-händelser:
 
-**Känd begränsning:** En utgången betalningssession kan lämna ordern som `pending`. Detta behöver kontrolleras mot uppgiftens krav på avbrutna ordrar.
+| Händelse                                   | Funktion                                   |
+| ------------------------------------------ | ------------------------------------------ |
+| `checkout.session.completed`               | Hantering av slutförd Checkout-session     |
+| `checkout.session.async_payment_succeeded` | Hantering av lyckad fördröjd betalning     |
+| `checkout.session.async_payment_failed`    | Hantering av misslyckad fördröjd betalning |
+| `checkout.session.expired`                 | Hantering av utgången Checkout-session     |
 
-### Produktbilder – Labb 4
+Webhook-endpoint:
+
+```text
+POST /api/stripe/webhook
+```
+
+Webhookens signatur verifieras innan betalningsinformationen behandlas.
+
+### Betalningsavstämning
+
+Betalningsavstämning används för att kontrollera orderns faktiska betalningsstatus mot Stripe.
+
+Om en webhook försenas eller inte kommer fram kan backend fortfarande kontrollera betalningen genom Stripe API.
+
+Databasfunktioner hanterar betalningsrelaterade uppdateringar atomärt för att minska risken för inkonsekventa order- och lageruppgifter.
+
+### Idempotens och skydd mot dubbelbetalning
+
+Betalningshanteringen är utformad för att samma betalning inte ska behandlas som en ny betalning flera gånger.
+
+Vid upprepad behandling av en redan betald order returneras resultatet `already_paid`.
+
+Lagersaldot ska inte minskas på nytt när samma betalning behandlas igen.
+
+Stripe-händelser registreras i databasen för att möjliggöra spårbarhet och säker hantering av upprepade händelser.
+
+### Avbrutna och utgångna betalningar
+
+Checkout-systemet stöder återhämtning efter avbrutna betalningsförsök.
+
+Backend kontrollerar den faktiska Stripe-sessionens status innan en obetald order kan avbrytas eller ersättas.
+
+En verifierat utgången, obetald order kan få orderstatus `cancelled` samtidigt som betalningsstatus förblir `pending`.
+
+Dessa två statusar beskriver olika saker:
+
+- Orderstatus beskriver beställningens livscykel.
+- Betalningsstatus beskriver om betalning har registrerats.
+
+En avbruten order ska inte orsaka lageravdrag.
+
+### Återhämtning från gästköp till kundkonto
+
+En kund kan påbörja ett köp som gäst och därefter logga in med Google.
+
+Systemet hanterar övergången genom att verifiera det tidigare betalningsförsöket och vid behov registrera ett nytt, kundbundet checkout-försök.
+
+Den tidigare ordern överförs inte automatiskt till ett annat kundkonto.
+
+Databasens behörighetskontroller och kopplingar mellan checkout-försök används för att förhindra obehörig återanvändning.
+
+### Genomförda betalningstester
+
+Följande funktioner har verifierats under projektets utveckling:
+
+- Skapande av Checkout-session med status `open`.
+- Lyckad betalning med sessionsstatus `complete`.
+- Order med betalningsstatus `paid`.
+- Registrerat lageravdrag.
+- Nekad kortbetalning.
+- Nytt betalningsförsök efter nekad kortbetalning.
+- Hantering av utgången Checkout-session.
+- Avbruten obetald order.
+- Återhämtning från gästköp till inloggad kund.
+- Upprepad betalningsbehandling med resultatet `already_paid`.
+- Oförändrat lagersaldo vid verifierad upprepad betalningsbehandling.
+- Betalning genom den driftsatta webbshoppen.
+- Bibehållen kundsession efter Stripe Checkout.
+- Signerad webhook till den driftsatta backendmiljön.
+
+Den 12 december 2026 verifierades även återleverans av en befintlig Stripe-händelse. Backend registrerade händelsen som `processed` med behandlingsresultatet `already_paid`.
+
+## Labb 4 – Produktbilder
 
 Produktbilder lagras i Supabase Storage.
 
-**Storage-bucket:** `product-images`
+Storage-bucket:
+
+```text
+product-images
+```
 
 Administratören kan skapa, redigera och ta bort produkter samt hantera produktbilder genom administrationsgränssnittet.
 
-Bilduppladdning sker genom Express-backend i stället för direkt från webbläsaren till Supabase Storage.
+Bilduppladdning sker genom Express-backend i stället för direkt från webbläsaren till Storage.
 
-Flödet är:
+### Uppladdningsflöde
 
 1. Administratören väljer en produktbild.
 2. React skickar bilden till Express-API:et.
@@ -108,151 +251,457 @@ Flödet är:
 6. Bildens publika URL sparas i produkttabellen.
 7. Bilden visas i webbshoppen.
 
-Implementationen stödjer JPEG/JPG med en maximal filstorlek på 5 MB.
+Den ursprungliga implementationen för uppgiften stöder JPEG/JPG med en maximal filstorlek på 5 MB.
 
 Backend använder unika filnamn för nya bilder och erbjuder en separat endpoint för borttagning av oanvända bilder.
 
-När en produkt uppdateras kan en ny bild laddas upp och ersätta den gamla. När en produkt tas bort hanteras även borttagning av dess bild genom backend.
+När en produkt uppdateras kan en ny bild ersätta den gamla. När en produkt tas bort hanteras även borttagning av dess bild genom backend.
 
-### Frakt – Labb 5
+## Labb 5 – Frakt
 
-Webbshoppen har en serverbaserad fraktintegration med mock-data.
+Webbshoppen använder en serverbaserad fraktintegration med mock-data.
 
-Fraktlogiken hanteras i backend och är separerad från frontend, vilket gör det möjligt att senare ersätta mock-tjänsten med en riktig fraktleverantör.
+Fraktlogiken är separerad från frontend, vilket gör det möjligt att senare ersätta mock-tjänsten med en riktig fraktleverantör.
 
-Den befintliga implementationen används för att simulera fraktinformation i beställningsflödet.
+Integrationen hanterar bland annat:
 
-## Kom igång lokalt
+- Postnummer.
+- Leveransområden.
+- Tillgängliga leveransalternativ.
+- Fraktkostnader.
+- Gräns för fri frakt.
+- Beräknade leveransdatum.
 
-### Förutsättningar
+Fraktkostnaden beräknas på backend och ingår i orderns totala belopp.
 
-- Node.js
-- npm
-- Git
-- Supabase-projekt
-- Stripe-konto i testläge
-- Algolia-konto
-- Tillgång till leverantörens API
+### Säkerhet i driftsatt miljö
 
-### 1. Klona projektet
+Mock-frakt är inte automatiskt tillåten i produktionsmiljön.
+
+För den driftsatta testbutiken måste mock-frakt uttryckligen aktiveras:
+
+```env
+ALLOW_MOCK_SHIPPING=true
+```
+
+Backend kräver dessutom att Stripe-nyckeln har formatet för en testnyckel.
+
+Mock-frakt ska inte användas för riktiga kommersiella beställningar.
+
+---
+
+# Inlämningsuppgift 2 – Konton och autentisering
+
+Kunder loggar in med Google genom OAuth 2.0 och OpenID Connect.
+
+Administratörer använder en separat GitHub-baserad autentisering.
+
+När en order har betalats kan kunden få en orderbekräftelse via Resend.
+
+Autentiseringsflödena hanteras genom Express-backend. Hemliga klientuppgifter och API-nycklar exponeras inte för webbläsaren.
+
+## 1. Inloggningsflödet med Google
+
+1. Kunden klickar på Fortsätt med Google.
+2. Webbläsaren skickas till `GET /api/auth/google`.
+3. Backend skapar ett slumpmässigt `state` och sparar det tillfälligt i en HttpOnly-cookie.
+4. Kunden skickas vidare till Google med behörigheterna `openid`, `email` och `profile`.
+5. Kunden autentiserar sig hos Google.
+6. Google skickar tillbaka kunden till backendens callback-endpoint.
+7. Backend verifierar att mottaget `state` överensstämmer med det sparade värdet.
+8. Backend byter authorization code mot tokens genom ett serverbaserat anrop.
+9. Googles ID-token verifieras med Jose.
+10. Kunduppgifterna valideras.
+11. Kunden identifieras genom Googles stabila `sub`-identifierare.
+12. En ny kund skapas vid behov.
+13. Backend skapar webbshoppens egen kundsession.
+14. Kunden skickas vidare till webbshoppen.
+
+### Skydd mot login CSRF
+
+OAuth-parametern `state` kopplar callbacken till en autentiseringsförfrågan som webbläsaren tidigare har startat.
+
+Om värdena inte överensstämmer avvisas autentiseringen.
+
+Detta skyddar mot attacker där en angripare försöker få en annan användare att logga in på fel konto.
+
+### State och PKCE
+
+Den ursprungliga implementationen använder `state` och ett serverbaserat kodutbyte med en hemlig klientnyckel.
+
+Backend fungerar som en confidential client.
+
+PKCE skulle kunna ge ytterligare skydd mot angrepp som involverar authorization codes. Det är därför en relevant framtida säkerhetsförbättring även för serverbaserade OAuth-klienter.
+
+### Kundidentifiering
+
+Kunder identifieras genom Googles `sub` i stället för enbart e-postadressen.
+
+Detta är viktigt eftersom e-postadresser kan förändras.
+
+Konton ska inte automatiskt slås samman enbart för att de har samma e-postadress.
+
+## 2. Administratörsautentisering med GitHub
+
+Administratörer använder ett separat GitHub OAuth-flöde.
+
+Backend verifierar användarens GitHub-identitet och kontrollerar att användarens numeriska GitHub-ID finns bland de tillåtna administratörerna.
+
+Tillåtna administratörer konfigureras genom:
+
+```env
+ADMIN_GITHUB_IDS=YOUR_ALLOWED_GITHUB_IDS
+```
+
+Administratörsautentisering och kundautentisering använder separata sessioner och behörigheter.
+
+En vanlig kundsession ger inte administratörsbehörighet.
+
+## 3. Tokens
+
+| Token                 | Utfärdare            | Användning                       | Lagring                                    |
+| --------------------- | -------------------- | -------------------------------- | ------------------------------------------ |
+| Authorization code    | OAuth-leverantör     | Byts mot tokens                  | Tillfällig                                 |
+| Google ID-token       | Google               | Verifiering av kundens identitet | Behandlas på backend                       |
+| Google access token   | Google               | Tillgång till beviljade resurser | Inte permanent lagrad för kundinloggningen |
+| Kundens sessions-JWT  | Webbshoppens backend | Kundautentisering                | HttpOnly-cookie                            |
+| Administratörssession | Webbshoppens backend | Administratörsautentisering      | Separat session-cookie                     |
+| OAuth state           | Webbshoppens backend | Skydd mot login CSRF             | Tillfällig cookie                          |
+| Checkout-token        | Webbshoppens backend | Auktorisering av checkout-försök | Hanteras separat från kundsessionen        |
+
+OAuth-leverantörernas tokens används på backend. Frontend behöver inte tillgång till hemliga OAuth-klientnycklar.
+
+## 4. Sessioner och JWT
+
+Kundautentiseringen använder en signerad JWT i en HttpOnly-cookie.
+
+Backend kontrollerar bland annat:
+
+- Tokenens signatur.
+- Utfärdare.
+- Mottagare.
+- Utgångstid.
+- Kundens identitet.
+
+Cookies använder säkerhetsattribut anpassade efter lokal utveckling och driftsatt miljö.
+
+JWT passar den serverless-baserade arkitekturen eftersom sessionens signatur kan verifieras utan att varje serverinstans behöver dela sessionsminne.
+
+### Risker och begränsningar
+
+En stulen JWT kan användas tills den upphör att gälla, om det inte finns en separat mekanism för återkallning.
+
+HttpOnly minskar risken för att JavaScript direkt läser session-cookien, men skyddar inte mot alla konsekvenser av XSS.
+
+Secure förhindrar att cookien skickas genom oskyddad HTTP-kommunikation i den driftsatta miljön.
+
+Cookie-baserad autentisering kräver även hänsyn till CSRF och tillåtna origins.
+
+En framtida förbättring kan vara individuellt återkallningsbara sessioner där verksamhetens säkerhetskrav motiverar det.
+
+## 5. Mina sidor
+
+Skyddade kundfunktioner kräver en giltig kundsession.
+
+Backend hämtar kundens identitet från den verifierade sessionen och inte från ett godtyckligt kund-ID som skickas från webbläsaren.
+
+Kunden kan se sina egna beställningar och deras status.
+
+Gäster kan fortfarande handla utan konto.
+
+Vid checkout kontrolleras både kundidentitet och de särskilda uppgifter som auktoriserar det aktuella checkout-försöket.
+
+### Genomförda säkerhetskontroller
+
+Följande har verifierats:
+
+- Kundinloggning genom Google.
+- Administratörsinloggning genom GitHub.
+- Kundens åtkomst till egna beställningar.
+- Isolering mellan kunders orderhistorik.
+- Bibehållen kundsession efter Stripe Checkout.
+- Avvisning av ogiltig checkout-token.
+- Avvisning av ofullständiga betalningsstatusförfrågningar.
+- Avvisning av checkout-återhämtning utan varukorgsautentisering.
+- Avvisning av felaktig Stripe-sessionskoppling.
+
+Ytterligare verifiering av vissa kombinationer av giltiga checkout-uppgifter och felaktig kundidentitet återstår.
+
+## 6. Orderbekräftelse via Resend
+
+Orderbekräftelser skickas genom Resend.
+
+E-postintegrationen är separerad från betalningslogiken genom en adapter och en persistent outbox.
+
+### E-postflöde
+
+1. Backend verifierar att betalningen har genomförts.
+2. Ordern markeras som betald och lageravdrag registreras.
+3. En orderbekräftelse registreras i databasen.
+4. En e-postprocessor hämtar och låser en tillgänglig uppgift.
+5. E-postmeddelandet förbereds.
+6. Meddelandet skickas till Resend med en idempotensnyckel.
+7. Resultatet registreras i databasen.
+8. Tillfälliga fel kan hanteras genom kontrollerade återförsök.
+
+E-postuppgifter lagras i:
+
+```text
+order_confirmation_outbox
+```
+
+E-postmeddelandet innehåller orderinformation, produkter, antal, priser, frakt och totalsumma.
+
+Innehållet förbereds i HTML- och textformat. Kund- och produktuppgifter hanteras på ett sätt som minskar risken för HTML-injektion.
+
+### Idempotens
+
+Varje orderbekräftelse har en beständig idempotensnyckel.
+
+Det förberedda meddelandet bevaras för återförsök så att samma utskick inte ändras mellan försök.
+
+Systemet använder en konservativ återförsöksperiod på 23 timmar.
+
+Om det inte längre är säkert att automatiskt försöka igen markeras uppgiften för avstämning.
+
+Detta minskar risken för dubbla utskick, men innebär inte en absolut garanti för exakt ett levererat meddelande under alla tänkbara driftfel.
+
+### Felhantering
+
+Ett misslyckat e-postutskick ska inte göra en redan genomförd betalning ogiltig.
+
+E-postfel registreras separat från betalningsstatus.
+
+Det gör att en misslyckad orderbekräftelse kan hanteras utan att betalningen eller lageravdraget behöver utföras igen.
+
+### E-post i serverless-miljö
+
+Vercel använder serverless-funktioner som inte kan förlita sig på permanenta bakgrundsprocesser.
+
+Därför försöker backend behandla orderbekräftelsen i samband med slutförd betalningsavstämning.
+
+Dessutom finns en schemalagd reservmekanism genom Supabase Cron och pg_net.
+
+Schemaläggaren anropar:
+
+```text
+POST /api/internal/jobs/order-confirmations
+```
+
+Anropet sker var femte minut.
+
+Endpointen skyddas med en separat Bearer-hemlighet som konfigureras på backend och i Supabase Vault.
+
+En schemalagd körning behandlar en tillgänglig e-postuppgift.
+
+Lokalt kan e-postprocessorn köras som en bakgrundsprocess i Express-servern.
+
+### Verifierad e-posthantering
+
+Den 12 december 2026 verifierades:
+
+- Autentiserade anrop till den driftsatta e-postprocessorn.
+- Automatiska anrop från Supabase Cron.
+- Avvisning av felaktiga autentiseringsuppgifter genom automatiserade tester.
+- Identifiering av en ogiltig Resend API-nyckel.
+- Lyckat direktanrop till Resend efter byte av API-nyckel.
+- Lyckad behandling av en tidigare misslyckad orderbekräftelse.
+
+Den återställda e-postuppgiften returnerade status `sent`.
+
+### Begränsning i testmiljön
+
+Resends testavsändare `onboarding@resend.dev` har begränsningar för vilka mottagare som kan användas.
+
+För en kommersiell lansering krävs en verifierad avsändardomän och lämplig e-postkonfiguration.
+
+## 7. Timeouts och datavalidering
+
+Externa integrationer använder validering och felhantering för att minska risken för att oväntade svar orsakar fel i applikationen.
+
+Zod används för att kontrollera inkommande data och relevanta svar från externa tjänster.
+
+Timeouts används i externa anrop där det behövs.
+
+Felmeddelanden till användaren ska vara begripliga och inte exponera hemliga nycklar eller interna säkerhetsuppgifter.
+
+---
+
+# Kom igång lokalt
+
+## Förutsättningar
+
+- Node.js 26.
+- npm 12.
+- Git.
+- Supabase-projekt med nödvändigt databasschema.
+- Stripe-konto i testläge.
+- Algolia-konto.
+- Google OAuth-konfiguration.
+- GitHub OAuth-konfiguration.
+- Resend-konto.
+- Tillgång till leverantörens API för produktimport.
+
+## 1. Klona projektet
 
 ```bash
 git clone https://github.com/Willi86/shopy-shop.git
 cd shopy-shop
 ```
 
-Repositoryt kan vara privat. I så fall krävs behörighet för att klona det.
+Repositoryt kan vara privat. Behörighet krävs i så fall för att klona det.
 
-### 2. Installera beroenden
+## 2. Installera beroenden
 
-Installera frontend från projektets rotmapp:
-
-```bash
-npm install
-```
-
-Installera backend:
+Kör från projektets rotmapp:
 
 ```bash
-cd server
-npm install
+npm ci
+npm --prefix server ci
 ```
 
-Gå tillbaka till rotmappen:
+Detta installerar beroenden enligt projektets befintliga lockfiler.
 
-```bash
-cd ..
+## 3. Konfigurera miljövariabler
+
+Frontend och backend använder separata miljövariabler.
+
+Exempelfiler:
+
+```text
+.env.example
+server/.env.example
 ```
 
-### 3. Konfigurera miljövariabler
-
-Projektet använder separata miljövariabler för frontend och backend.
-
-Det finns två exempelfiler:
-
-- `.env.example` – frontend
-- `server/.env.example` – backend
-
-Kopiera exempelfilerna till riktiga `.env`-filer.
-
-#### Frontend
-
-Skapa `.env` i projektets rotmapp.
-
-I PowerShell:
+Kopiera exempelfilerna vid en ny installation:
 
 ```powershell
 Copy-Item .env.example .env
-```
-
-Frontend använder:
-
-```env
-VITE_SUPABASE_URL=https://YOUR_PROJECT_REF.supabase.co
-VITE_SUPABASE_PUBLISHABLE_KEY=YOUR_SUPABASE_PUBLISHABLE_KEY
-VITE_API_URL=http://localhost:3001
-```
-
-Ersätt platshållarna med uppgifterna från Supabase.
-
-#### Backend
-
-Skapa `server/.env`.
-
-I PowerShell, från projektets rotmapp:
-
-```powershell
 Copy-Item server/.env.example server/.env
 ```
 
-Backend använder:
+Skriv inte över befintliga miljöfiler om projektet redan är konfigurerat.
+
+### Frontend
+
+Exempel på lokal konfiguration:
+
+```env
+VITE_SUPABASE_URL=https://YOUR_PROJECT_REF.supabase.co
+VITE_SUPABASE_PUBLISHABLE_KEY=YOUR_PUBLISHABLE_KEY
+VITE_API_URL=http://localhost:3001
+VITE_TURNSTILE_SITE_KEY=YOUR_PUBLIC_SITE_KEY
+```
+
+### Backend
+
+Följande är en översikt över centrala miljövariabler. Projektets exempelfiler och aktuella backendkonfiguration ska också kontrolleras vid en ny installation.
 
 ```env
 PORT=3001
 FRONTEND_ORIGIN=http://localhost:5173
 
 SUPABASE_URL=https://YOUR_PROJECT_REF.supabase.co
-SUPABASE_PUBLISHABLE_KEY=YOUR_SUPABASE_PUBLISHABLE_KEY
-SUPABASE_SERVICE_ROLE_KEY=YOUR_SUPABASE_SECRET_KEY
-
-TEST_PAYMENT_WEBHOOK_SECRET=YOUR_TEST_PAYMENT_WEBHOOK_SECRET
+SUPABASE_PUBLISHABLE_KEY=YOUR_PUBLISHABLE_KEY
+SUPABASE_SERVICE_ROLE_KEY=YOUR_SERVICE_ROLE_KEY
 
 STRIPE_SECRET_KEY=sk_test_REPLACE_ME
 STRIPE_WEBHOOK_SECRET=whsec_REPLACE_ME
+
+GOOGLE_CLIENT_ID=YOUR_GOOGLE_CLIENT_ID
+GOOGLE_CLIENT_SECRET=YOUR_GOOGLE_CLIENT_SECRET
+GOOGLE_CALLBACK_URL=http://localhost:3001/api/auth/google/callback
+
+GITHUB_CLIENT_ID=YOUR_GITHUB_CLIENT_ID
+GITHUB_CLIENT_SECRET=YOUR_GITHUB_CLIENT_SECRET
+GITHUB_CALLBACK_URL=http://localhost:3001/api/auth/github/callback
+ADMIN_GITHUB_IDS=YOUR_ALLOWED_GITHUB_IDS
+
+CUSTOMER_SESSION_SECRET=YOUR_RANDOM_SECRET
+ADMIN_SESSION_SECRET=YOUR_RANDOM_SECRET
+CHECKOUT_TOKEN_SECRET=YOUR_RANDOM_SECRET
+API_SECURITY_SECRET=YOUR_RANDOM_SECRET
+
+ALGOLIA_APP_ID=YOUR_ALGOLIA_APP_ID
+ALGOLIA_WRITE_API_KEY=YOUR_ALGOLIA_API_KEY
+ALGOLIA_INDEX_NAME=YOUR_INDEX_NAME
+
+SUPPLIER_API_BASE_URL=YOUR_SUPPLIER_URL
+SUPPLIER_API_KEY=YOUR_SUPPLIER_API_KEY
+SUPPLIER_INDUSTRY=YOUR_SUPPLIER_INDUSTRY
+SUPPLIER_CURRENCY=EUR
+
+RESEND_API_KEY=YOUR_RESEND_API_KEY
+EMAIL_FROM=onboarding@resend.dev
+ORDER_CONFIRMATION_CRON_SECRET=YOUR_RANDOM_SECRET
+
+TURNSTILE_SECRET_KEY=YOUR_TURNSTILE_SECRET
+TURNSTILE_ALLOWED_HOSTNAMES=localhost
+
+ALLOW_MOCK_SHIPPING=true
+SUPPORT_INBOUND_ENABLED=false
+PAYMENT_RECONCILIATION_ENABLED=false
 ```
 
-Ange de riktiga nycklarna i `server/.env`.
+Vissa funktioner, exempelvis supportintegrationer, kräver ytterligare miljövariabler.
 
-**Viktigt:**
+Platshållarna ovan är inte giltiga autentiseringsuppgifter.
 
-- Lägg aldrig riktiga hemliga nycklar i `.env.example`.
-- Publicera aldrig `server/.env` på GitHub.
+För hemligheter som kräver 64 hexadecimala tecken kan ett kryptografiskt slumpmässigt värde genereras med Node.js:
+
+```powershell
+node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))"
+```
+
+Använd separata hemligheter för separata säkerhetsfunktioner.
+
+### Säkerhet för miljövariabler
+
+- Lägg aldrig riktiga hemligheter i `.env.example`.
+- Publicera aldrig privata `.env`-filer på GitHub.
 - Variabler som börjar med `VITE_` exponeras för webbläsaren.
-- Supabase service-role-nyckeln och Stripes hemliga nycklar får endast användas på backend.
-- Kontrollera att `.gitignore` utesluter `.env`-filer men tillåter `.env.example`.
+- Supabase service-role-nyckeln får endast användas på backend.
+- Stripes hemliga nycklar får endast användas på backend.
+- OAuth client secrets får endast användas på backend.
+- Resends API-nyckel får endast användas på backend.
+- Kontrollera att `.gitignore` utesluter privata miljöfiler.
+- Använd separata konfigurationer för lokal utveckling och deployment.
 
-Ytterligare konfiguration för externa tjänster ska dokumenteras om den används av projektet.
+## 4. Databas
 
-### 4. Starta backend
+Projektet använder PostgreSQL genom Supabase.
 
-Öppna en terminal i projektets rotmapp:
+Databasen innehåller bland annat produkter, kunder, varukorgar, ordrar, checkout-försök, Stripe-sessioner, webhook-händelser och e-postuppgifter.
+
+Vissa kritiska funktioner hanteras genom PostgreSQL-funktioner och transaktioner.
+
+Databasens privata migrations- och säkerhetskopior förvaras separat från utbildningsrepositoryt.
+
+En fullständig nyinstallation kräver därför tillgång till det korrekta databasschemat och dess funktioner.
+
+## 5. Starta backend
+
+Från projektets rotmapp:
 
 ```bash
-cd server
-npm run dev
+npm --prefix server run dev
 ```
 
 Backend använder normalt:
 
-`http://localhost:3001`
+```text
+http://localhost:3001
+```
 
-Kontrollera att servern fungerar:
+Health endpoint:
 
-`http://localhost:3001/api/health`
+```text
+http://localhost:3001/api/health
+```
 
-### 5. Starta frontend
+## 6. Starta frontend
 
-Öppna en ny terminal i projektets rotmapp:
+Öppna en separat terminal i projektets rotmapp:
 
 ```bash
 npm run dev
@@ -260,77 +709,200 @@ npm run dev
 
 Frontend använder normalt:
 
-`http://localhost:5173`
-
-### 6. Testa Stripe lokalt
-
-Stripe används i testläge.
-
-För att ta emot webhook-händelser lokalt behöver Stripe CLI köras.
-
-Exempel för Windows PowerShell:
-
-```powershell
-C:\stripe\stripe.exe listen --events checkout.session.completed,checkout.session.expired,checkout.session.async_payment_succeeded,checkout.session.async_payment_failed --forward-to http://localhost:3001/api/stripe/webhook
+```text
+http://localhost:5173
 ```
 
-Ange webhook-signeringnyckeln från den aktuella Stripe CLI-sessionen i backendmiljön:
+## 7. Testa Stripe lokalt
+
+Stripe CLI används för att vidarebefordra webhook-händelser till den lokala backendmiljön.
+
+```powershell
+stripe listen --events checkout.session.completed,checkout.session.expired,checkout.session.async_payment_succeeded,checkout.session.async_payment_failed --forward-to http://localhost:3001/api/stripe/webhook
+```
+
+Använd webhook-hemligheten från den aktuella Stripe CLI-sessionen i den lokala backendmiljön.
 
 ```env
 STRIPE_WEBHOOK_SECRET=whsec_REPLACE_ME
 ```
 
-Starta om backend efter att miljövariabeln har ändrats.
+Starta om backend efter ändringen.
 
-#### Testkort – lyckad betalning
+Den lokala webhook-hemligheten ska inte förväxlas med den driftsatta webhookens signeringshemlighet.
+
+### Testkort för lyckad betalning
 
 ```text
 Kortnummer: 4242 4242 4242 4242
-Utgångsdatum: 12/28
+Utgångsdatum: Valfritt framtida datum
 CVC: 123
 ```
 
-#### Testkort – nekad betalning
+### Testkort för nekad betalning
 
 ```text
 Kortnummer: 4000 0000 0000 0002
-Utgångsdatum: 12/28
+Utgångsdatum: Valfritt framtida datum
 CVC: 123
 ```
 
 Inga riktiga pengar används vid testbetalningarna.
 
-#### Testa betalningsflödet
+---
 
-1. Starta frontend och backend.
-2. Starta Stripe CLI.
-3. Öppna webbshoppen.
-4. Lägg en produkt i varukorgen.
-5. Gå till kassan.
-6. Starta Stripe Checkout.
-7. Genomför betalningen med ett testkort.
-8. Kontrollera att ordern registreras som betald.
-9. Kontrollera att lagersaldot uppdateras.
+# Deployment och driftsättning
 
-För att testa en nekad betalning används testkortet för nekade betalningar.
+Frontend och backend körs som separata Vercel-projekt.
 
-Kunden ska då kunna försöka igen med ett giltigt testkort.
+## Frontend
 
-## Deployment
+Projekt:
 
-**Deployad webbshop:** [LÄGG IN DIN DEPLOYADE URL HÄR]
+```text
+shopy-shop
+```
 
-**GitHub-repository:**
+Publik adress:
 
-https://github.com/Willi86/shopy-shop
+```text
+https://shopy-shop-gamma.vercel.app
+```
 
-Applikationen är driftsatt med frontend och backend.
+Frontendens API-anrop går genom webbshoppens egen domän.
 
-Miljövariabler konfigureras i respektive hostingmiljö.
+```env
+VITE_API_URL=https://shopy-shop-gamma.vercel.app
+```
 
-Stripe använder en webhook-endpoint som är tillgänglig från internet.
+Detta är viktigt för att kundens och administratörens sessioner ska fungera korrekt tillsammans med webbshoppens API-anrop.
 
-Hemliga API-nycklar och autentiseringsuppgifter lagras på backend och ska aldrig exponeras i frontend.
+## Backend
+
+Projekt:
+
+```text
+shopy-shop-q2q6
+```
+
+Publik adress:
+
+```text
+https://shopy-shop-q2q6.vercel.app
+```
+
+Centrala deployment-specifika inställningar:
+
+```env
+FRONTEND_ORIGIN=https://shopy-shop-gamma.vercel.app
+
+GOOGLE_CALLBACK_URL=https://shopy-shop-gamma.vercel.app/api/auth/google/callback
+
+GITHUB_CALLBACK_URL=https://shopy-shop-gamma.vercel.app/api/auth/github/callback
+
+TURNSTILE_ALLOWED_HOSTNAMES=shopy-shop-gamma.vercel.app
+
+ALLOW_MOCK_SHIPPING=true
+```
+
+Hemliga nycklar konfigureras i Vercels Environment Variables.
+
+Den driftsatta testmiljön använder Stripe-testnycklar.
+
+## Stripe webhook
+
+```text
+https://shopy-shop-q2q6.vercel.app/api/stripe/webhook
+```
+
+Webhooken är aktiverad i Stripe-testmiljön.
+
+Backendens `STRIPE_WEBHOOK_SECRET` ska motsvara denna destinations signeringshemlighet.
+
+## Schemalagd e-posthantering
+
+Supabase Cron anropar den driftsatta e-postprocessorn var femte minut.
+
+Schemaläggarens hemlighet lagras i Supabase Vault och motsvarande backendvariabel konfigureras i Vercel.
+
+Inga autentiseringshemligheter publiceras i detta repository.
+
+---
+
+# Testning och kvalitetssäkring
+
+## Automatiserade backendtester
+
+Kör från projektets rotmapp:
+
+```bash
+npm --prefix server test
+```
+
+Betalningsrelaterade tester kan köras separat:
+
+```bash
+npm --prefix server run test:payments
+```
+
+## TypeScript
+
+```bash
+npx tsc --noEmit
+```
+
+## Produktionsbygge
+
+```bash
+npm run build
+```
+
+## Senaste verifierade testresultat
+
+Datum: 12 december 2026.
+
+| Kontroll                        | Resultat              |
+| ------------------------------- | --------------------- |
+| Backendtester                   | 109 av 109 godkända   |
+| Misslyckade backendtester       | 0                     |
+| Överhoppade backendtester       | 0                     |
+| TypeScript                      | Inga rapporterade fel |
+| Produktionsbygge                | Godkänt               |
+| Driftsatt frontend              | Verifierad            |
+| Driftsatt backend               | Verifierad            |
+| Google-inloggning               | Verifierad            |
+| GitHub-administratörsinloggning | Verifierad            |
+| Stripe Checkout                 | Verifierad i testläge |
+| Stripe webhook                  | Verifierad i testläge |
+| Upprepad betalningsbehandling   | Verifierad            |
+| Kundsession efter checkout      | Verifierad            |
+| E-postprocessor                 | Verifierad            |
+| Automatisk schemaläggare        | Verifierad            |
+
+Backendtesterna omfattar bland annat betalningsåterhämtning, hantering av Stripe-sessioner, supportfunktioner och autentisering av den schemalagda e-postprocessorn.
+
+Manuella integrationstester har även genomförts genom Postman, Stripe Dashboard, Supabase och den driftsatta webbshoppen.
+
+## Kända begränsningar och fortsatt arbete
+
+Projektet är en fungerande driftsatt testbutik, inte en färdig kommersiell produktionstjänst.
+
+Följande återstår eller behöver vidareutvecklas:
+
+- Fullständig verifiering av samtidiga förstabetalningar.
+- Fullständig verifiering av samtidig första registrering av ersättningsförsök.
+- Ytterligare HTTP-baserade kontroller av checkout-auktorisering mellan olika kundidentiteter.
+- Riktig fraktleverantör.
+- Stripe i live-läge.
+- Verifierad avsändardomän för e-post.
+- Fullständig kommersiell övervakning och driftberedskap.
+- Förbättrad prestanda genom lazy loading och code splitting.
+
+Produktionsbygget är godkänt men Vite rapporterar en varning om JavaScript-paketets storlek.
+
+Den senaste byggda JavaScript-filen var cirka 785 KB minifierad och 213 KB gzip-komprimerad.
+
+Detta planeras att förbättras genom koduppdelning i stället för att enbart höja varningsgränsen.
 
 ---
 
@@ -346,7 +918,11 @@ Algolia används för produktsökning. Min backend kommunicerar med söktjänste
 
 Stripe kombinerar API-anrop, redirect och webhooks. Express skapar betalningssessionen, kunden genomför betalningen hos Stripe och Stripe skickar därefter en webhook. Webhooken är viktig eftersom betalningsstatus inte ska bestämmas av vad webbläsaren visar.
 
-Supabase används via API för databasåtkomst och lagring av produktbilder. Bilderna ligger i molnlagring medan produktinformationen innehåller referenser till dem.
+Supabase används för databasåtkomst och lagring av produktbilder. Bilderna ligger i molnlagring medan produktinformationen innehåller referenser till dem.
+
+Google och GitHub använder OAuth-baserade autentiseringsflöden. Detta gör det möjligt att autentisera användare utan att webbshoppen själv behöver hantera deras lösenord hos dessa tjänster.
+
+Resend används för transaktionell e-post. Genom en persistent outbox separeras e-postutskick från den kritiska betalningshanteringen.
 
 ## 2. Varför externa anrop går via Express
 
@@ -372,6 +948,10 @@ Supabase förenklar både databasåtkomst och lagring av bilder. Jag behöver in
 
 Leverantörsintegrationen gör att jag kan importera produktkataloger automatiskt i stället för att registrera produkterna manuellt.
 
+OAuth-baserad autentisering minskar behovet av att själv hantera användarnas lösenord.
+
+Resend gör det möjligt att skicka transaktionell e-post utan att utveckla och drifta en egen e-postserver.
+
 ## 4. Vad händer om en extern tjänst inte fungerar?
 
 Beroendet av externa tjänster innebär att vissa funktioner kan påverkas av driftstörningar.
@@ -380,11 +960,15 @@ Om leverantörens API inte svarar kan nya produkter inte importeras, men de prod
 
 Om Algolia är otillgängligt påverkas produktsökningen. Webbshoppen behöver då visa ett begripligt felmeddelande i stället för att krascha.
 
-Om Stripe inte svarar ska kunden inte få en felaktig betalningsbekräftelse. Ordern ska förbli obetald tills en verifierad betalning har registrerats.
+Om Stripe inte svarar ska kunden inte få en felaktig betalningsbekräftelse. Ordern ska inte markeras som betald utan verifierad betalningsinformation.
+
+Om en Stripe-webhook uteblir kan betalningsavstämningen kontrollera den faktiska betalningsstatusen mot Stripe.
 
 Om Supabase Storage inte fungerar kan bilduppladdningar misslyckas. En befintlig produktbild bör behållas om en ny uppladdning inte lyckas.
 
-Dessa situationer visar varför felhantering, timeout och tydlig återkoppling är viktiga delar av integrationsarbetet.
+Om Resend inte fungerar ska en redan genomförd betalning inte påverkas. E-postuppgiften hanteras separat och kan vid lämpliga fel återförsökas.
+
+Dessa situationer visar varför felhantering, timeout, idempotens och tydlig återkoppling är viktiga delar av integrationsarbetet.
 
 ## 5. Risker med externa beroenden
 
@@ -396,7 +980,21 @@ Det finns också en risk att API:er förändras och att integrationen måste upp
 
 Personuppgifter behöver hanteras med hänsyn till GDPR. Vid betalningar är det särskilt viktigt att bara behandla den information som faktiskt behövs och att undvika att lagra känsliga kortuppgifter i den egna applikationen.
 
+Hemliga API-nycklar kan upphöra att fungera eller behöva bytas ut. Det är därför viktigt att skilja mellan fel i den egna applikationen och autentiseringsfel hos en extern leverantör.
+
 Jag minskar beroendet genom att samla integrationslogiken i backend och hålla externa tjänsters detaljer separerade från användargränssnittet.
+
+## 6. Erfarenheter från deployment
+
+Under driftsättningen upptäckte jag att en applikation som fungerar lokalt inte automatiskt fungerar på samma sätt i en serverless-miljö.
+
+Lokala bakgrundsprocesser kan exempelvis inte förväntas fortsätta köras permanent i Vercel.
+
+Detta löstes för orderbekräftelser genom en persistent outbox, direkt behandling efter betalningsavstämning och schemalagda HTTP-anrop från Supabase.
+
+Jag upptäckte också betydelsen av korrekt domänkonfiguration för autentisering. Genom att låta frontendens API-anrop gå genom webbshoppens egen domän kunde sessionerna fungera korrekt även efter externa redirects.
+
+Arbetet visade dessutom vikten av att testa externa tjänster separat. Ett direkt Postman-anrop till Resend gjorde det möjligt att identifiera en ogiltig API-nyckel utan att ändra betalningslogiken eller skapa nya ordrar.
 
 ## Slutsats
 
@@ -406,21 +1004,47 @@ Den viktigaste erfarenheten är att en integration inte bara handlar om att skic
 
 Stripe-integrationen är ett tydligt exempel, eftersom en lyckad betalning måste påverka både orderstatus och lagersaldo på ett kontrollerat sätt.
 
+E-postintegrationen visar dessutom varför mindre kritiska funktioner bör separeras från betalningshanteringen.
+
 Projektet har också visat värdet av att bygga en backend som fungerar som ett gemensamt gränssnitt mellan frontend, databasen och externa tjänster.
+
+På längre sikt vill jag vidareutveckla denna arkitektur till en återanvändbar e-handelsplattform där gemensamma funktioner kan användas i flera olika webbshoppar.
 
 ---
 
-## Status inför inlämning
+# Status inför inlämning
 
-| Del                       | Status                                                                       |
-| ------------------------- | ---------------------------------------------------------------------------- |
-| Labb 1 – CSV/XML-import   | Implementerad                                                                |
-| Labb 2 – Algolia          | Implementerad                                                                |
-| Labb 3 – Stripe           | Implementerad och lokalt testad; utgångna orderstatusar behöver kontrolleras |
-| Labb 4 – Supabase Storage | Implementerad via Express med JPEG-stöd                                      |
-| Labb 5 – Frakt            | Serverbaserad mock implementerad                                             |
-| Deployment                | Driftsatt                                                                    |
-| README och reflektion     | Uppdaterade                                                                  |
+| Del                             | Status                                             |
+| ------------------------------- | -------------------------------------------------- |
+| Labb 1 – CSV/XML-import         | Implementerad                                      |
+| Labb 2 – Algolia                | Implementerad                                      |
+| Labb 3 – Stripe                 | Implementerad och verifierad i driftsatt testmiljö |
+| Labb 4 – Supabase Storage       | Implementerad                                      |
+| Labb 5 – Frakt                  | Serverbaserad mock implementerad                   |
+| Google-autentisering            | Implementerad och verifierad                       |
+| GitHub-autentisering            | Implementerad och verifierad                       |
+| Kundkonton och orderhistorik    | Implementerade                                     |
+| Checkout-återhämtning           | Implementerad                                      |
+| Orderbekräftelse via Resend     | Implementerad och verifierad på processornivå      |
+| Automatisk e-posthantering      | Implementerad och schemalagd                       |
+| Deployment                      | Driftsatt och verifierad                           |
+| Automatiserade backendtester    | 109 av 109 godkända                                |
+| TypeScript och produktionsbygge | Godkända                                           |
+| README och reflektion           | Uppdaterade                                        |
+
+## Fortsatt utveckling
+
+Projektets fortsatta utveckling omfattar:
+
+1. Förbättrad design och användarupplevelse.
+2. Mobilanpassning, tillgänglighet och prestanda.
+3. Produktpersonalisering.
+4. Riktiga produktionsintegrationer.
+5. Kommersiell lansering.
+6. Automatiserade tillverkningsflöden.
+7. En modulär och återanvändbar e-handelsplattform.
+
+Dessa funktioner ingår i den långsiktiga utvecklingsplanen och ska inte betraktas som färdigimplementerade.
 
 ## Författare
 
@@ -428,80 +1052,13 @@ Projektet har också visat värdet av att bygga en backend som fungerar som ett 
 
 Systemutvecklare – Medieinstitutet
 
-## Utbildningsuppgift
+## Utbildningsuppgifter
 
-**Inlämningsuppgift 1 – Integrera shoppen med omvärlden**
+- Inlämningsuppgift 1 – Integrera shoppen med omvärlden.
+- Inlämningsuppgift 2 – Konton och autentisering.
 
-Inlämningsdatum: oktober 2026
-https://shopy-shop-gamma.vercel.app/
+Ursprunglig inlämningsperiod: oktober 2026.
 
+Senaste dokumentationsuppdatering: 12 december 2026.
 
-
-
-
-
-## Inlämningsuppgift 2 – Konton och autentisering
-
-Kunder loggar in med Google (OAuth 2.0 + OpenID Connect) och shoppen skickar en orderbekräftelse via e-post med Resend när en order är betald. Hela inloggningen går via backend (Express på Vercel). Client secrets och API-nycklar finns bara som miljövariabler på servern (`.env` lokalt, Vercels Environment Variables i produktion) och når aldrig webbläsaren. Den deployade shoppen: https://shopy-shop-gamma.vercel.app
-
-### 1. Inloggningsflödet (Google)
-
-1. Kunden klickar på **Fortsätt med Google** på `/login`. Webbläsaren går till `GET /api/auth/google` på vår server.
-2. Servern skapar ett slumpmässigt `state` (32 slumpbytes, base64url) och sparar det i en `httpOnly`-cookie (`google_oauth_state`, 10 minuter, `secure` i produktion, `SameSite=Lax`). Servern skickar sedan kunden vidare till Google med `scope=openid email profile` (minsta möjliga scope) och samma `state`.
-3. Kunden loggar in hos Google och godkänner. Google skickar tillbaka kunden till `GET /api/auth/google/callback?code=…&state=…`.
-4. Servern jämför `state` i adressen med `state` i cookien (med `timingSafeEqual`) och raderar cookien direkt. Stämmer de inte överens, eller om kunden avbröt (`error` i adressen), avvisas inloggningen och kunden skickas till `/login` med ett begripligt felmeddelande.
-5. Servern byter `code` mot tokens hos Googles token-endpoint. Det sker på servern, med vår client secret, och med timeout på 5 sekunder.
-6. Servern läser kunden ur Googles **ID-token** (en JWT) och verifierar den med `jose` mot Googles publika nycklar (JWKS): signaturen (RS256), utfärdaren `iss` (Google), mottagaren `aud` (vårt client ID) och utgångstiden `exp`. Uppgifterna valideras sedan med Zod (`sub`, `email`, `email_verified`, `name`). En overifierad e-postadress avvisas.
-7. Servern letar upp kunden i tabellen `customers` via Googles **`sub`**, inte via e-postadressen, eftersom `sub` är stabilt och en e-postadress kan ändras. Finns ingen kund skapas en ny vid första inloggningen (`google_sub`, e-post, namn). Nästa gång hittas samma kund och ingen ny skapas (`google_sub` är `UNIQUE` i databasen).
-8. Servern skapar shoppens egen session (se avsnitt 3), sätter den i en cookie och skickar kunden till Mina sidor (`/my-account`).
-
-**Vad `state` skyddar mot.** `state` skyddar mot CSRF mot inloggningen ("login CSRF"). Utan `state` kan en angripare lura en kund att öppna en callback-adress med angriparens egen `code`, så att kunden loggas in på angriparens konto. Med `state` fungerar bara en callback som hör ihop med en inloggning som just den webbläsaren startade, eftersom värdet måste matcha cookien.
-
-**Varför bara `state` och inte PKCE.** Jag valde `state`. PKCE skyddar mot att en stulen `code` används av någon annan. Shoppen är en *confidential client*: koden byts på servern och kräver vår client secret, som aldrig lämnar servern. En stulen `code` är därför värdelös utan secret. PKCE hade gett ett extra lager (försvar i flera led) och skulle vara ett måste för en ren webbläsarapp eller mobilapp utan hemlighet, men kravet är `state` och/eller PKCE och `state` räcker för vår serverbaserade lösning.
-
-**Redan befintlig inloggning med lösenord.** Adminernas inloggning med e-post och lösenord finns kvar (Supabase Auth, en separat tabell). Google är ett andra sätt att logga in, för kunder. Konton slås **inte** ihop på e-postadressen: kunder identifieras bara med `google_sub`, så en kund aldrig kan ta över ett annat konto bara genom att ha samma e-postadress. E-post är därför inte unik i `customers`.
-
-### 2. Tokens
-
-| Token | Varifrån | Används till | Sparas | Livslängd |
-|---|---|---|---|---|
-| Authorization code | Google, i callback-adressen | Byts mot tokens, direkt | Sparas inte | Kort och kan användas en gång |
-| Googles ID-token (JWT) | Google, vid kodbytet | Läsa vem kunden är (`sub`, e-post, namn) | Sparas inte, kastas efter verifieringen | Cirka 1 timme (`exp`) |
-| Googles access token | Google, vid kodbytet | Används inte, eftersom allt vi behöver finns i ID-token | Sparas inte | Kort |
-| Shoppens sessions-JWT | Vår server | Visa att kunden är inloggad | `httpOnly`-cookie `customer_session` | 7 dagar |
-| `state` | Vår server | Skydda inloggningen | `httpOnly`-cookie, raderas i callbacken | 10 minuter |
-
-Googles tokens når aldrig webbläsaren eller React. Webbläsaren får bara shoppens egen session-cookie, som JavaScript inte kan läsa (`httpOnly`).
-
-### 3. Session eller JWT
-
-Jag valde **JWT i en `httpOnly`-cookie**. Efter inloggningen signerar servern en JWT (HS256, `CUSTOMER_SESSION_SECRET`, utfärdare `priamos-shop`, mottagare `customer`, `sub` = kundens id i databasen, giltig i 7 dagar). Cookien är `httpOnly`, `secure` i produktion och `SameSite=None` i produktion (annars `Lax`). Servern kontrollerar signatur, utfärdare, mottagare och utgångstid vid varje anrop.
-
-Varför JWT: Backend körs som serverless-funktioner på Vercel, utan delat minne mellan anrop. En klassisk session kräver en sessionstabell eller Redis, och en databasuppslagning per anrop. En JWT är tillståndslös, och servern behöver bara hemligheten för att kontrollera den.
-
-Nackdelen och riskerna, och vad jag gör åt dem:
-- **Stulen token.** En JWT kan inte återkallas enskilt före `exp`. Den som stjäl cookien kan agera som kunden i upp till 7 dagar. Att cookien är `httpOnly` gör den svår att stjäla med XSS, och `secure` hindrar att den skickas över ofrisk anslutning. Nödbromsen är att byta `CUSTOMER_SESSION_SECRET`, vilket ogiltigförklarar alla sessioner och loggar ut alla kunder.
-- **Kortare livslängd** minskar risken ytterligare, till priset av oftare inloggning.
-- **När en server-session passar bättre:** när man måste kunna spärra en enskild session direkt, till exempel för administratörer eller känsliga system. Då lagrar man sessionen i databasen och raderar raden vid utloggning eller misstanke om stöld. För en kund som bara ser sina egna beställningar väger bekvämligheten med JWT tyngre.
-- Utloggning raderar cookien (`POST /api/auth/logout`).
-
-### 4. Mina sidor
-
-Skyddade routes under `/api/customers` kräver en giltig kundsession och svarar **401** utan inloggning. Servern hämtar kundens id ur sessions-JWT, aldrig ur något webbläsaren skickar, så en kund ser bara sina egna ordrar. En order som läggs när kunden är inloggad kopplas till kundkontot (`orders.customer_id`) genom `optionalCustomer`-middlewaren i checkouten. Gäster kan fortfarande handla utan konto.
-
-### 5. Orderbekräftelse via e-post (Resend)
-
-- **Adapter.** Bara en fil, `integrations/emailAdapter.js`, känner till Resends adress och API-nyckel (`RESEND_API_KEY`, `EMAIL_FROM`, båda som miljövariabler). Anropet har timeout på 8 sekunder, och Resends svar valideras med Zod innan det används.
-- **När den skickas.** I Stripe-webhooken (`checkout.session.completed`), efter att ordern har markerats som betald, aldrig när kunden klickar på "Köp".
-- **Innehåll.** Ordernummer i ämnesraden. I mejlet finns kundens namn, produkterna med antal och pris, frakt och totalsumma, både som `html` och `text`. Kundens uppgifter (namn, produktnamn) escapas innan de hamnar i HTML:en.
-- **En bekräftelse per order.** Varje utskick har headern `Idempotency-Key: order-confirmation/<orderns id>`. Om Stripe skickar samma webhook flera gånger skickar Resend ändå bara ett mejl.
-- **Fel stoppar inte ordern.** Mejlfunktionen kastar aldrig. Misslyckas utskicket (fel nyckel, timeout, fel från Resend) loggas felet i serverns logg, ordern är redan betald och webhooken svarar inte 500 på grund av mejlet.
-- **Testning.** Utan egen domän skickar jag från `onboarding@resend.dev`, som bara kan leverera till e-postadressen på mitt Resend-konto. Jag testade därför med den adressen.
-
-### 6. Timeouts och validering
-
-Alla externa anrop har timeout: Googles token-endpoint och JWKS (5 s), Supabase (5 s) och Resend (8 s). Svar från Google, Supabase och Resend valideras med Zod innan de används. Fel ger ett begripligt meddelande i stället för en kraschad sida.
-
-### 7. environment variables
-
-Lokalt i `.env` (finns i `.gitignore`), i produktion i Vercels Environment Variables. Exempel finns i `.env.example` utan riktiga värden: `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_CALLBACK_URL`, `CUSTOMER_SESSION_SECRET`, `RESEND_API_KEY`, `EMAIL_FROM`.
+**Deployad webbshop:** https://shopy-shop-gamma.vercel.app

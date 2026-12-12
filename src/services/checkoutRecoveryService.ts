@@ -62,8 +62,26 @@ export type CheckoutRefundedResult = {
   originalAttemptId: string;
 };
 
+export type CheckoutStaleReplacedResult = {
+  status: "stale_replaced";
+
+  originalAttemptId: string;
+
+  replacementAttemptId: string;
+};
+
+export type CheckoutGuestReplacedResult = {
+  status: "guest_replaced";
+
+  originalAttemptId: string;
+
+  replacementAttemptId: string;
+};
+
 export type CheckoutRecoveryResult =
   | CheckoutRetiredResult
+  | CheckoutStaleReplacedResult
+  | CheckoutGuestReplacedResult
   | CheckoutRecoveredResult
   | CheckoutPaidResult
   | CheckoutRefundedResult;
@@ -300,6 +318,48 @@ function parseRecoveryResponse(
       originalAttemptId,
 
       replacementAttemptId: payload.replacementAttemptId.toLowerCase(),
+    };
+  }
+
+  // ----------------------------------------------------------
+  // A.1 Safely replaced stale checkout
+  // ----------------------------------------------------------
+  //
+  // Migration 025_23 permits replacement without granting
+  // access to the original order or payment authorization.
+  //
+  // Only the two attempt identifiers may be returned.
+  //
+  // ----------------------------------------------------------
+
+  if (
+    payload.status === "stale_replaced" ||
+    payload.status === "guest_replaced"
+  ) {
+    const allowedKeys = new Set([
+      "status",
+      "originalAttemptId",
+      "replacementAttemptId",
+    ]);
+
+    if (
+      Object.keys(payload).some(
+        (key) => !allowedKeys.has(key),
+      ) ||
+      !isUuid(payload.replacementAttemptId) ||
+      payload.replacementAttemptId.toLowerCase() ===
+        originalAttemptId
+    ) {
+      throw invalidResponse();
+    }
+
+    return {
+      status: payload.status,
+
+      originalAttemptId,
+
+      replacementAttemptId:
+        payload.replacementAttemptId.toLowerCase(),
     };
   }
 

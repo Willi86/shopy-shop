@@ -38,6 +38,7 @@ import { createPaymentReconciliationWorker } from "./payments/paymentReconciliat
 
 import { createOrderConfirmationRouter } from "./orders/orderConfirmationRoutes.js";
 import { startOrderConfirmationWorker } from "./emails/orderConfirmationWorker.js";
+import { createOrderConfirmationCronRouter } from "./emails/orderConfirmationCronRoutes.js";
 
 import { createCustomerSupportRouter } from "./support/customerSupportRoutes.js";
 import { createInboundSupportRouter } from "./support/inboundSupportRoutes.js";
@@ -274,6 +275,18 @@ if (SUPPORT_INBOUND_ENABLED) {
 app.use(
   express.json({
     limit: "100kb",
+  }),
+);
+
+// ============================================================
+// INTERNAL SCHEDULED EMAIL JOBS
+// ============================================================
+
+app.use(
+  "/api",
+
+  createOrderConfirmationCronRouter({
+    paymentDb,
   }),
 );
 

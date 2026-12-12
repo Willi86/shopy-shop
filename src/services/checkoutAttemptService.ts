@@ -70,12 +70,24 @@ export type CheckoutAttemptPreparation = {
   attempt: CheckoutAttempt;
 };
 
+export type CheckoutAttemptStaleReplacement = {
+  originalAttemptId: string;
+
+  replacementAttemptId: string;
+};
+
 export type CheckoutAttemptTransition =
   | (CheckoutAttemptReplacement & {
     status: "recovered";
   })
   | (CheckoutAttemptRetirement & {
     status: "retired";
+  })
+  | (CheckoutAttemptStaleReplacement & {
+    status: "stale_replaced";
+  })
+  | (CheckoutAttemptStaleReplacement & {
+    status: "guest_replaced";
   });
 
 type CheckoutAttemptErrorCode =
@@ -659,6 +671,8 @@ function validateTransition(
       break;
 
     case "retired":
+    case "stale_replaced":
+    case "guest_replaced":
       if ("originalOrderId" in transition) {
         throw new CheckoutAttemptError(
           "INVALID_REPLACEMENT",
@@ -701,10 +715,6 @@ function applyCheckoutTransition(
 
   const replacementAttemptId = transition.replacementAttemptId.toLowerCase();
 
-  const originalOrderId = transition.status === "recovered"
-    ? transition.originalOrderId.toLowerCase()
-    : undefined;
-
   const existingAttempt = getCheckoutAttempt();
 
   if (!existingAttempt) {
@@ -712,6 +722,31 @@ function applyCheckoutTransition(
       "REPLACEMENT_CONFLICT",
     );
   }
+
+  // A stale replacement does not disclose the original
+  // order ID. Preserve only the identity already known
+  // to this browser.
+  //
+  // Repeated responses must use the previous order ID,
+  // not the replacement's newly associated order ID.
+
+  const alreadyAdopted =
+    existingAttempt.attemptId.toLowerCase() ===
+      replacementAttemptId;
+
+  const originalOrderId =
+    transition.status === "recovered"
+      ? transition.originalOrderId.toLowerCase()
+      : (
+          transition.status === "stale_replaced" ||
+          transition.status === "guest_replaced"
+        )
+        ? (
+          alreadyAdopted
+            ? existingAttempt.previousOrderId
+            : existingAttempt.orderId
+        )?.toLowerCase()
+        : undefined;
 
   // ----------------------------------------------------------
   // A. Handle repeated recovery responses
@@ -780,7 +815,7 @@ function applyCheckoutTransition(
         "ORDER_CONFLICT",
       );
     }
-  } else {
+  } else if (transition.status === "recovered") {
     // The browser may have lost the original
     // order creation response.
     //
@@ -807,6 +842,24 @@ function applyCheckoutTransition(
         "ORDER_CONFLICT",
       );
     }
+  }
+
+  // ----------------------------------------------------------
+  // D.1 Validate stale replacement history
+  // ----------------------------------------------------------
+
+  if (
+    (
+      transition.status === "stale_replaced" ||
+      transition.status === "guest_replaced"
+    ) &&
+    originalOrderId &&
+    existingAttempt.previousOrderId?.toLowerCase() ===
+      originalOrderId
+  ) {
+    throw new CheckoutAttemptError(
+      "ORDER_CONFLICT",
+    );
   }
 
   // ----------------------------------------------------------
