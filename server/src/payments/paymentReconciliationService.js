@@ -914,6 +914,32 @@ async function reconcileFailedPayment({
 // 13. PUBLIC SERVICE FACTORY
 // ============================================================
 
+async function processServerlessOrderConfirmation({
+  paymentDb,
+  orderId,
+}) {
+  if (!process.env.VERCEL) {
+    return;
+  }
+
+  try {
+    const { processOrderConfirmation } = await import(
+      "../emails/orderConfirmationWorker.js"
+    );
+
+    await processOrderConfirmation({
+      paymentDb,
+      orderId,
+    });
+  } catch (error) {
+    console.error("[ORDER CONFIRMATION] Processing failed", {
+      orderId,
+      errorName:
+        error instanceof Error ? error.name : "UnknownError",
+    });
+  }
+}
+
 export function createPaymentReconciliationService({ stripe, paymentDb }) {
   if (
     typeof stripe?.checkout?.sessions?.retrieve !== "function" ||
@@ -1226,7 +1252,16 @@ export function createPaymentReconciliationService({ stripe, paymentDb }) {
     }
 
     // --------------------------------------------------------
-    // M. Return confirmed payment information
+    // M. Process confirmation email on Vercel
+    // --------------------------------------------------------
+
+    await processServerlessOrderConfirmation({
+      paymentDb,
+      orderId: currentOrder.id,
+    });
+
+    // --------------------------------------------------------
+    // N. Return confirmed payment information
     // --------------------------------------------------------
 
     return {
